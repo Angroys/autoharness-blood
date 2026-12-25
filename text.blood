@@ -1,0 +1,292 @@
+/// The parts of Python's `str` behaviour the original relies on, over UTF-8 text.
+///
+/// A lone surrogate, which Python's JSON reader accepts and UTF-8 cannot hold, is kept as a
+/// code point of the last private plane (`SURROGATE_BASE` + its low 11 bits).
+namespace ah.text
+
+pub const SURROGATE_BASE: u32 = 0x10F800
+
+/// A decoded code point and its width in bytes.
+@derive(Copy)
+pub struct Cp { pub c: u32, pub n: u64 }
+
+@inline
+pub fn at(b: [u8], i: u64) -> Cp {
+    let x = b[i].to_u32()
+    if x < 0x80 { return Cp { c: x, n: 1 } }
+    let left = b.len() - i
+    if x >= 0xF0 && left >= 4 {
+        return Cp { c: ((x & 7) << 18) | ((b[i + 1].to_u32() & 63) << 12) | ((b[i + 2].to_u32() & 63) << 6) | (b[i + 3].to_u32() & 63), n: 4 }
+    }
+    if x >= 0xE0 && left >= 3 { return Cp { c: ((x & 15) << 12) | ((b[i + 1].to_u32() & 63) << 6) | (b[i + 2].to_u32() & 63), n: 3 } }
+    if x >= 0xC0 && left >= 2 { return Cp { c: ((x & 31) << 6) | (b[i + 1].to_u32() & 63), n: 2 } }
+    Cp { c: x, n: 1 }
+}
+
+/// Start of the code point that ends at `i`.
+@inline
+pub fn before(b: [u8], i: u64) -> u64 {
+    let p = i - 1
+    while p > 0 && (b[p] & 0xC0) == 0x80 { p -= 1 }
+    p
+}
+
+/// `len(s)`: code points.
+pub fn length(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 0
+    for x in b { if (x & 0xC0) != 0x80 { n += 1 } }
+    n
+}
+
+/// `s[:n]` in code points.
+pub fn head(s: str, n: u64) -> str {
+    let b: [u8] = s
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < b.len() && k < n {
+        i += at(b, i).n
+        k += 1
+    }
+    s[0..i].clone()
+}
+
+pub fn is_space(c: u32) -> bool {
+    if c < 0x80 { return c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) }
+    c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+pub fn is_alnum(c: u32) -> bool {
+    if c < 0x80 { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+    ah.tables.within(ah.tables.ALNUM, c)
+}
+
+pub fn is_decimal(c: u32) -> bool {
+    if c < 0x80 { return c >= '0' && c <= '9' }
+    ah.tables.within(ah.tables.DECIMAL, c)
+}
+
+pub fn is_printable(c: u32) -> bool {
+    if c < 0x80 { return c >= 32 && c < 127 }
+    if c >= SURROGATE_BASE { return false }
+    !ah.tables.within(ah.tables.UNPRINTABLE, c)
+}
+
+/// `(start, end)` of `s.strip()`.
+pub fn strip_range(b: [u8], from: u64, to: u64) -> (u64, u64) {
+    let i = from
+    let e = to
+    while i < e {
+        let p = at(b, i)
+        if !is_space(p.c) { break }
+        i += p.n
+    }
+    while e > i {
+        let q = before(b, e)
+        if !is_space(at(b, q).c) { break }
+        e = q
+    }
+    (i, e)
+}
+
+pub fn strip(s: str) -> str {
+    let r = strip_range(s, 0, s.len())
+    s[r.0..r.1].clone()
+}
+
+pub fn blank(s: str) -> bool {
+    let r = strip_range(s, 0, s.len())
+    r.0 == r.1
+}
+
+/// `" ".join(s.split())`.
+pub fn collapse(s: str) -> str {
+    let b: [u8] = s
+    let out: str = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let p = at(b, i)
+        if is_space(p.c) {
+            i += p.n
+            continue
+        }
+        let j = i
+        while j < b.len() {
+            let q = at(b, j)
+            if is_space(q.c) { break }
+            j += q.n
+        }
+        if out.len() > 0 { out.push(" ") }
+        out.push(s[i..j])
+        i = j
+    }
+    out
+}
+
+/// Byte ranges of `s.splitlines()`.
+pub fn line_ranges(b: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b[i]
+        let n: u64 = 0
+        if x < 0x80 {
+            if x == '\r' && i + 1 < b.len() && b[i + 1] == '\n' { n = 2 }
+            else if (x >= 10 && x <= 13) || (x >= 28 && x <= 30) { n = 1 }
+        } else if x == 0xC2 && i + 1 < b.len() && b[i + 1] == 0x85 { n = 2 }
+        else if x == 0xE2 && i + 2 < b.len() && b[i + 1] == 0x80 && (b[i + 2] == 0xA8 || b[i + 2] == 0xA9) { n = 3 }
+        if n > 0 {
+            out.push((start, i))
+            i += n
+            start = i
+        } else { i += 1 }
+    }
+    if start < b.len() { out.push((start, b.len())) }
+    out
+}
+
+pub fn splitlines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in line_ranges(s) { out.push(s[r.0..r.1].clone()) }
+    out
+}
+
+/// Text mode reading: `\r\n` and `\r` become `\n`, undecodable bytes U+FFFD.
+pub fn newlines(move s: str) -> str {
+    if !s.contains("\r") { return s }
+    s.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+pub fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Python's `int(text)` for ASCII digits, or `None` for its `ValueError` (or a value past 64 bits).
+pub fn parse_int(raw: str) -> Option<i64> {
+    let s = strip(raw)
+    let b: [u8] = s
+    let i: u64 = 0
+    let neg = false
+    if b.len() > 0 && (b[0] == '-' || b[0] == '+') {
+        neg = b[0] == '-'
+        i = 1
+    }
+    if i >= b.len() { return .None }
+    let v: u64 = 0
+    let last_digit = false
+    while i < b.len() {
+        if b[i] == '_' {
+            if !last_digit || i + 1 == b.len() { return .None }
+            last_digit = false
+        } else if is_ascii_digit(b[i]) {
+            if v > 900_000_000_000_000_000 { return .None }
+            v = v * 10 + (b[i] - '0').to_u64()
+            last_digit = true
+        } else { return .None }
+        i += 1
+    }
+    .Some(if neg { -(v.to_i64()) } else { v.to_i64() })
+}
+
+/// `repr(s)`.
+pub fn repr(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    let q: u8 = if s.contains("'") && !s.contains("\"") { '"' } else { '\'' }
+    out.push_byte(q)
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let p = at(b, i)
+        if p.c == q.to_u32() || p.c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(p.c.to_u8())
+        } else if p.c == '\n' { out.push_str("\\n") }
+        else if p.c == '\r' { out.push_str("\\r") }
+        else if p.c == '\t' { out.push_str("\\t") }
+        else if is_printable(p.c) { out.push_bytes(b[i..i + p.n]) }
+        else {
+            let c = if p.c >= SURROGATE_BASE { 0xD800 + (p.c - SURROGATE_BASE) } else { p.c }
+            if c < 0x100 { out.push_str("\\x${std.text.fmt_hex_u64(c.to_u64(), 2)}") }
+            else if c < 0x10000 { out.push_str("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}") }
+            else { out.push_str("\\U${std.text.fmt_hex_u64(c.to_u64(), 8)}") }
+        }
+        i += p.n
+    }
+    out.push_byte(q)
+    out.into_str_lossy()
+}
+
+/// Whether the text holds a lone surrogate, so Python could not write it as UTF-8. The index is in
+/// code points, as `UnicodeEncodeError` reports it.
+pub fn surrogate_at(s: str) -> Option<(u64, u32)> {
+    let b: [u8] = s
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < b.len() {
+        // Only plane 16 starts with F4.
+        if b[i] == 0xF4 {
+            let p = at(b, i)
+            if p.c >= SURROGATE_BASE { return .Some((k, 0xD800 + (p.c - SURROGATE_BASE))) }
+        }
+        if (b[i] & 0xC0) != 0x80 { k += 1 }
+        i += 1
+    }
+    .None
+}
+
+/// Removes trailing bytes equal to `c`.
+pub fn rstrip(s: str, c: u8) -> str {
+    let e = s.len()
+    while e > 0 && s.byte(e - 1) == c { e -= 1 }
+    s[0..e].clone()
+}
+
+pub fn hex(bytes: [u8]) -> str {
+    let out: str = ""
+    for x in bytes { out.push_hex_u64(x.to_u64(), 2) }
+    out
+}
+
+pub fn sha256(s: str) -> str {
+    let d = std.crypto.sha256(s)
+    hex(d)
+}
+
+pub fn contains(xs: [str], s: str) -> bool {
+    for x in xs { if x == s { return true } }
+    false
+}
+
+pub fn joined(xs: [str], sep: str) -> str {
+    let out: str = ""
+    for i in 0..xs.len() {
+        if i > 0 { out.push(sep) }
+        out.push(xs[i])
+    }
+    out
+}
+
+/// The number of non-overlapping `needle`s, and where the first is.
+pub fn count(s: str, needle: str) -> u64 {
+    if needle.len() == 0 { return length(s) + 1 }
+    let n: u64 = 0
+    let i: u64 = 0
+    while true {
+        let p = s.find_from(needle, i) ?? break
+        n += 1
+        i = p + needle.len()
+    }
+    n
+}
+
+test "python text rules" {
+    assert strip("\u{a0} a b\u{85}\n") == "a b"
+    assert collapse(" a\n\tb  c ") == "a b c"
+    assert splitlines("a\r\nb\u{2028}c\n\nd") == ["a", "b", "c", "", "d"]
+    assert splitlines("") == []
+    assert repr("it's") == "\"it's\""
+    assert repr("a\"'\n\u{1}\u{200b}é") == "'a\"\\'\\n\\x01\\u200bé'"
+    assert (parse_int(" 1_000 ") ?? 0) == 1000
+    assert parse_int("1__0").is_none() && parse_int("").is_none() && parse_int("5x").is_none()
+    assert head("héllo", 2) == "hé" && length("héllo") == 5
+    assert sha256("abc").starts_with("ba7816bf")
+}

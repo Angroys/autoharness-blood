@@ -1,0 +1,895 @@
+/// Whether Python source parses: the grammar of CPython 3.15 as a yes or no, in place of the
+/// original's `ast.parse`.
+namespace ah.pysyntax
+
+/// What an expression can stand as.
+const TARGET: u32 = 1
+const SINGLE: u32 = 2
+const NAME: u32 = 4
+const DELETE: u32 = 8
+const STARRED: u32 = 16
+const ANY: u32 = 15
+
+/// `prologue` holds while only a docstring and `__future__` imports were seen.
+struct P { src: str, toks: Vec<ah.pylex.Tok>, i: u64, depth: u64, prologue: bool }
+
+pub fn parses(src: str) -> bool {
+    try {
+        let toks = ah.pylex.scan(src)?
+        let p = P { src: src.clone(), toks, i: 0, depth: 0, prologue: true }
+        while kind(p) != .End { statement(mut p)? }
+        true
+    } catch { _ => false }
+}
+
+fn kind(p: P) -> ah.pylex.Kind { p.toks[p.i].kind }
+fn text_at(p: P, i: u64) -> view str { p.src[p.toks[i].from..p.toks[i].to] }
+
+fn plain(k: ah.pylex.Kind) -> bool { k == .Op || k == .Keyword || k == .Name }
+fn sees_at(p: P, i: u64, s: str) -> bool { i < p.toks.len() && plain(p.toks[i].kind) && text_at(p, i) == s }
+fn sees(p: P, s: str) -> bool { sees_at(p, p.i, s) }
+
+fn eat(mut p: P, s: str) -> bool {
+    if !sees(p, s) { return false }
+    p.i += 1
+    true
+}
+
+fn bad(p: P) -> ah.pylex.Bad { ah.pylex.Bad { at: p.toks[p.i].from } }
+fn need(mut p: P, s: str) fails { ah.pylex.Bad } { if !eat(mut p, s) { fail bad(p) } }
+fn need_kind(mut p: P, k: ah.pylex.Kind) fails { ah.pylex.Bad } {
+    if kind(p) != k { fail bad(p) }
+    p.i += 1
+}
+fn name(mut p: P) fails { ah.pylex.Bad } { need_kind(mut p, .Name)? }
+
+fn enter(mut p: P) fails { ah.pylex.Bad } {
+    p.depth += 1
+    if p.depth > 2000 { fail bad(p) }
+}
+
+// --- statements ---
+
+fn block(mut p: P) fails { ah.pylex.Bad } {
+    need(mut p, ":")?
+    if kind(p) != .Newline { return simple_line(mut p)? }
+    p.i += 1
+    need_kind(mut p, .Indent)?
+    while kind(p) != .Dedent {
+        if kind(p) == .End { fail bad(p) }
+        statement(mut p)?
+    }
+    p.i += 1
+}
+
+fn simple_line(mut p: P) fails { ah.pylex.Bad } {
+    simple(mut p)?
+    while eat(mut p, ";") { if kind(p) == .Newline { break } else { simple(mut p)? } }
+    need_kind(mut p, .Newline)?
+}
+
+fn statement(mut p: P) fails { ah.pylex.Bad } {
+    enter(mut p)?
+    compound(mut p)?
+    p.depth -= 1
+}
+
+fn compound(mut p: P) fails { ah.pylex.Bad } {
+    if kind(p) == .Indent || kind(p) == .Newline { fail bad(p) }
+    let before = p.prologue
+    p.prologue = false
+    if eat(mut p, "if") {
+        named(mut p)?
+        block(mut p)?
+        while eat(mut p, "elif") {
+            named(mut p)?
+            block(mut p)?
+        }
+        if eat(mut p, "else") { block(mut p)? }
+    } else if eat(mut p, "while") {
+        named(mut p)?
+        block(mut p)?
+        if eat(mut p, "else") { block(mut p)? }
+    } else if sees(p, "@") {
+        while eat(mut p, "@") {
+            named(mut p)?
+            need_kind(mut p, .Newline)?
+        }
+        if eat(mut p, "class") { return class(mut p)? }
+        let _ = eat(mut p, "async")
+        need(mut p, "def")?
+        function(mut p)?
+    } else if eat(mut p, "async") {
+        if eat(mut p, "def") { function(mut p)? } else if eat(mut p, "for") { for_loop(mut p)? } else {
+            need(mut p, "with")?
+            with_block(mut p)?
+        }
+    } else if eat(mut p, "for") { for_loop(mut p)? } else if eat(mut p, "def") { function(mut p)? } else if eat(mut p, "class") { class(mut p)? } else if eat(mut p, "with") { with_block(mut p)? } else if eat(mut p, "try") { try_block(mut p)? } else if sees(p, "match") && kind(p) == .Name && match_head(p) { match_block(mut p)? } else {
+        p.prologue = before
+        simple_line(mut p)?
+    }
+}
+
+const FUTURE: [str; 10] = ["nested_scopes", "generators", "division", "absolute_import", "with_statement", "print_function", "unicode_literals", "barry_as_FLUFL", "generator_stop", "annotations"]
+
+/// Whether the statement at `at` leaves the prologue open; an unknown future feature is an error.
+fn opening(p: P, at: u64) -> bool fails { ah.pylex.Bad } {
+    if sees_at(p, at, "from") && sees_at(p, at + 1, "__future__") && sees_at(p, at + 2, "import") {
+        let named = true
+        for i in at + 3..p.i {
+            if sees_at(p, i, "(") || sees_at(p, i, ")") { continue }
+            if sees_at(p, i, ",") { named = true } else if named {
+                if !ah.text.contains(FUTURE, text_at(p, i)) { fail ah.pylex.Bad { at: p.toks[i].from } }
+                named = false
+            }
+        }
+        return true
+    }
+    if at != 0 { return false }
+    for i in 0..p.i { if p.toks[i].kind != .Text { return false } }
+    true
+}
+
+fn for_loop(mut p: P) fails { ah.pylex.Bad } {
+    targets(mut p)?
+    need(mut p, "in")?
+    let _ = star_list(mut p)?
+    block(mut p)?
+    if eat(mut p, "else") { block(mut p)? }
+}
+
+/// `a, *b, c[0]` before `in` or `=`.
+fn targets(mut p: P) fails { ah.pylex.Bad } {
+    while true {
+        let _ = eat(mut p, "*")
+        if sees(p, "*") || (bitor(mut p)? & TARGET) == 0 { fail bad(p) }
+        if !eat(mut p, ",") || sees(p, "in") || sees(p, "=") { return }
+    }
+}
+
+fn type_params(mut p: P) fails { ah.pylex.Bad } {
+    if !eat(mut p, "[") { return }
+    while true {
+        let star = eat(mut p, "*")
+        let double = !star && eat(mut p, "**")
+        name(mut p)?
+        if !star && !double && eat(mut p, ":") { expression(mut p)? }
+        if eat(mut p, "=") {
+            if star && eat(mut p, "*") { let _ = bitor(mut p)? } else { expression(mut p)? }
+        }
+        if !eat(mut p, ",") { return need(mut p, "]")? }
+        if eat(mut p, "]") { return }
+    }
+}
+
+fn function(mut p: P) fails { ah.pylex.Bad } {
+    name(mut p)?
+    type_params(mut p)?
+    need(mut p, "(")?
+    params(mut p, ")", true)?
+    need(mut p, ")")?
+    if eat(mut p, "->") { expression(mut p)? }
+    block(mut p)?
+}
+
+fn params(mut p: P, end: str, notes: bool) fails { ah.pylex.Bad } {
+    let count: u64 = 0
+    let defaulted = false
+    let slashed = false
+    let starred = false
+    while !sees(p, end) {
+        if eat(mut p, "/") {
+            if slashed || starred || count == 0 { fail bad(p) }
+            slashed = true
+        } else if eat(mut p, "**") {
+            name(mut p)?
+            if notes && eat(mut p, ":") { expression(mut p)? }
+            let _ = eat(mut p, ",")
+            if !sees(p, end) { fail bad(p) }
+            return
+        } else if eat(mut p, "*") {
+            if starred { fail bad(p) }
+            starred = true
+            if sees(p, ",") {
+                // A bare star needs a named parameter after it.
+                if sees_at(p, p.i + 1, end) || sees_at(p, p.i + 1, "**") { fail bad(p) }
+            } else {
+                name(mut p)?
+                if notes && eat(mut p, ":") { if eat(mut p, "*") { let _ = bitor(mut p)? } else { expression(mut p)? } }
+            }
+        } else {
+            name(mut p)?
+            count += 1
+            if notes && eat(mut p, ":") { expression(mut p)? }
+            if eat(mut p, "=") {
+                expression(mut p)?
+                defaulted = true
+            } else if defaulted && !starred { fail bad(p) }
+        }
+        if !eat(mut p, ",") { break }
+    }
+}
+
+fn class(mut p: P) fails { ah.pylex.Bad } {
+    name(mut p)?
+    type_params(mut p)?
+    if eat(mut p, "(") { arguments(mut p, false)? }
+    block(mut p)?
+}
+
+fn with_items(mut p: P, close: bool) fails { ah.pylex.Bad } {
+    while true {
+        expression(mut p)?
+        if eat(mut p, "as") { star_target(mut p)? }
+        if !eat(mut p, ",") { break }
+        if close && sees(p, ")") { break }
+    }
+    if close { need(mut p, ")")? }
+    if !sees(p, ":") { fail bad(p) }
+}
+
+fn star_target(mut p: P) fails { ah.pylex.Bad } {
+    let _ = eat(mut p, "*")
+    if (bitor(mut p)? & TARGET) == 0 { fail bad(p) }
+}
+
+fn with_block(mut p: P) fails { ah.pylex.Bad } {
+    let at = p.i
+    let depth = p.depth
+    let grouped = false
+    if eat(mut p, "(") {
+        grouped = try {
+            with_items(mut p, true)?
+            true
+        } catch { _ => false }
+    }
+    if !grouped {
+        p.i = at
+        p.depth = depth
+        with_items(mut p, false)?
+    }
+    block(mut p)?
+}
+
+fn try_block(mut p: P) fails { ah.pylex.Bad } {
+    block(mut p)?
+    if eat(mut p, "finally") { return block(mut p)? }
+    if !sees(p, "except") { fail bad(p) }
+    let group = sees_at(p, p.i + 1, "*")
+    while eat(mut p, "except") {
+        if eat(mut p, "*") != group { fail bad(p) }
+        if group || !sees(p, ":") {
+            expression(mut p)?
+            let several = false
+            while eat(mut p, ",") {
+                several = true
+                if sees(p, ":") { break }
+                expression(mut p)?
+            }
+            if eat(mut p, "as") {
+                if several { fail bad(p) }
+                name(mut p)?
+            }
+        }
+        block(mut p)?
+    }
+    if eat(mut p, "else") { block(mut p)? }
+    if eat(mut p, "finally") { block(mut p)? }
+}
+
+fn simple(mut p: P) fails { ah.pylex.Bad } {
+    let at = p.i
+    small(mut p)?
+    if p.prologue { p.prologue = opening(p, at)? }
+}
+
+fn small(mut p: P) fails { ah.pylex.Bad } {
+    if eat(mut p, "pass") || eat(mut p, "break") || eat(mut p, "continue") { return }
+    if eat(mut p, "return") {
+        if !ends(p) { let _ = star_list(mut p)? }
+        return
+    }
+    if eat(mut p, "raise") {
+        if ends(p) { return }
+        expression(mut p)?
+        if eat(mut p, "from") { expression(mut p)? }
+        return
+    }
+    if eat(mut p, "global") || eat(mut p, "nonlocal") {
+        name(mut p)?
+        while eat(mut p, ",") { name(mut p)? }
+        return
+    }
+    if eat(mut p, "assert") {
+        expression(mut p)?
+        if eat(mut p, ",") { expression(mut p)? }
+        return
+    }
+    if eat(mut p, "del") {
+        while true {
+            if (bitor(mut p)? & DELETE) == 0 { fail bad(p) }
+            if !eat(mut p, ",") || ends(p) { return }
+        }
+    }
+    if sees(p, "lazy") && (sees_at(p, p.i + 1, "import") || sees_at(p, p.i + 1, "from")) { p.i += 1 }
+    if eat(mut p, "import") {
+        while true {
+            dotted(mut p)?
+            if eat(mut p, "as") { name(mut p)? }
+            if !eat(mut p, ",") { return }
+        }
+    }
+    if eat(mut p, "from") { return from_import(mut p)? }
+    if sees(p, "type") && kind(p) == .Name && p.toks[p.i + 1].kind == .Name {
+        p.i += 2
+        type_params(mut p)?
+        need(mut p, "=")?
+        return expression(mut p)?
+    }
+    assignment(mut p)?
+}
+
+fn ends(p: P) -> bool { kind(p) == .Newline || sees(p, ";") }
+
+fn dotted(mut p: P) fails { ah.pylex.Bad } {
+    name(mut p)?
+    while eat(mut p, ".") { name(mut p)? }
+}
+
+fn from_import(mut p: P) fails { ah.pylex.Bad } {
+    let dots = false
+    while eat(mut p, ".") || eat(mut p, "...") { dots = true }
+    if !dots || !sees(p, "import") { dotted(mut p)? }
+    need(mut p, "import")?
+    if eat(mut p, "*") { return }
+    let grouped = eat(mut p, "(")
+    while true {
+        name(mut p)?
+        if eat(mut p, "as") { name(mut p)? }
+        if !eat(mut p, ",") { break }
+        if grouped && sees(p, ")") { break }
+    }
+    if grouped { need(mut p, ")")? }
+}
+
+fn augmented(p: P) -> bool {
+    if kind(p) != .Op { return false }
+    for op in ["+=", "-=", "*=", "/=", "//=", "%=", "@=", "&=", "|=", "^=", ">>=", "<<=", "**="] { if sees(p, op) { return true } }
+    false
+}
+
+fn value(mut p: P) -> u32 fails { ah.pylex.Bad } { if sees(p, "yield") { yielded(mut p)? } else { star_list(mut p)? } }
+
+fn assignment(mut p: P) fails { ah.pylex.Bad } {
+    let first = p.i
+    let f = value(mut p)?
+    if sees(p, ":") {
+        if (f & SINGLE) == 0 { fail ah.pylex.Bad { at: first } }
+        p.i += 1
+        expression(mut p)?
+        if eat(mut p, "=") { let _ = value(mut p)? }
+        return
+    }
+    if augmented(p) {
+        if (f & SINGLE) == 0 { fail bad(p) }
+        p.i += 1
+        let _ = value(mut p)?
+        return
+    }
+    while sees(p, "=") {
+        if (f & TARGET) == 0 { fail bad(p) }
+        p.i += 1
+        f = value(mut p)?
+    }
+}
+
+// --- match ---
+
+/// Whether a line that starts with `match` is a match statement: its subject ends in `:` and a
+/// newline, and the block starts with `case`.
+fn match_head(p: P) -> bool {
+    let i = p.i + 1
+    if sees_at(p, i, ":") { return false }
+    while p.toks[i].kind != .Newline {
+        if p.toks[i].kind == .End { return false }
+        i += 1
+    }
+    sees_at(p, i - 1, ":") && p.toks[i + 1].kind == .Indent && sees_at(p, i + 2, "case")
+}
+
+fn match_block(mut p: P) fails { ah.pylex.Bad } {
+    p.i += 1
+    star_named_list(mut p, ":")?
+    need(mut p, ":")?
+    need_kind(mut p, .Newline)?
+    need_kind(mut p, .Indent)?
+    while eat(mut p, "case") {
+        pattern_list(mut p)?
+        if eat(mut p, "if") { named(mut p)? }
+        block(mut p)?
+    }
+    need_kind(mut p, .Dedent)?
+}
+
+fn pattern_list(mut p: P) fails { ah.pylex.Bad } {
+    let first = p.i
+    let star = star_pattern(mut p)?
+    if star && !sees(p, ",") { fail ah.pylex.Bad { at: p.toks[first].from } }
+    while eat(mut p, ",") {
+        if sees(p, ":") || sees(p, "if") { return }
+        let _ = star_pattern(mut p)?
+    }
+}
+
+fn star_pattern(mut p: P) -> bool fails { ah.pylex.Bad } {
+    if eat(mut p, "*") {
+        name(mut p)?
+        return true
+    }
+    pattern(mut p)?
+    false
+}
+
+fn pattern(mut p: P) fails { ah.pylex.Bad } {
+    enter(mut p)?
+    closed(mut p)?
+    while eat(mut p, "|") { closed(mut p)? }
+    if eat(mut p, "as") {
+        if sees(p, "_") { fail bad(p) }
+        name(mut p)?
+    }
+    p.depth -= 1
+}
+
+fn signed(mut p: P) fails { ah.pylex.Bad } {
+    let _ = eat(mut p, "-")
+    need_kind(mut p, .Number)?
+}
+
+fn imaginary(p: P) -> bool {
+    let t = text_at(p, p.i)
+    t.ends_with("j") || t.ends_with("J")
+}
+
+fn literal(mut p: P) fails { ah.pylex.Bad } {
+    if eat(mut p, "None") || eat(mut p, "True") || eat(mut p, "False") { return }
+    if kind(p) == .Number || sees(p, "-") {
+        let _ = eat(mut p, "-")
+        if kind(p) != .Number { fail bad(p) }
+        let im = imaginary(p)
+        p.i += 1
+        if eat(mut p, "+") || eat(mut p, "-") {
+            if im || kind(p) != .Number || !imaginary(p) { fail bad(p) }
+            p.i += 1
+        }
+        return
+    }
+    strings(mut p)?
+}
+
+fn closed(mut p: P) fails { ah.pylex.Bad } {
+    let round = eat(mut p, "(")
+    if round || eat(mut p, "[") {
+        let end: str = if round { ")" } else { "]" }
+        let only_star = false
+        let n: u64 = 0
+        let comma = false
+        while !sees(p, end) {
+            only_star = star_pattern(mut p)?
+            n += 1
+            comma = eat(mut p, ",")
+            if !comma { break }
+        }
+        need(mut p, end)?
+        if round && n == 1 && only_star && !comma { fail bad(p) }
+        return
+    }
+    if eat(mut p, "{") {
+        while !sees(p, "}") {
+            if eat(mut p, "**") {
+                name(mut p)?
+                let _ = eat(mut p, ",")
+                break
+            }
+            if kind(p) == .Name {
+                dotted(mut p)?
+                if !sees_at(p, p.i - 2, ".") { fail bad(p) }
+            } else { literal(mut p)? }
+            need(mut p, ":")?
+            pattern(mut p)?
+            if !eat(mut p, ",") { break }
+        }
+        return need(mut p, "}")?
+    }
+    if kind(p) != .Name { return literal(mut p)? }
+    dotted(mut p)?
+    if !eat(mut p, "(") { return }
+    let keyed = false
+    while !sees(p, ")") {
+        if kind(p) == .Name && sees_at(p, p.i + 1, "=") {
+            p.i += 2
+            keyed = true
+        } else if keyed { fail bad(p) }
+        pattern(mut p)?
+        if !eat(mut p, ",") { break }
+    }
+    need(mut p, ")")?
+}
+
+// --- expressions ---
+
+fn yielded(mut p: P) -> u32 fails { ah.pylex.Bad } {
+    need(mut p, "yield")?
+    if eat(mut p, "from") { expression(mut p)? } else if !ends(p) && !sees(p, ")") && !sees(p, "=") && !sees(p, "}") && !sees(p, "!") && !sees(p, ":") { let _ = star_list(mut p)? }
+    0
+}
+
+/// What cannot start one more element of an unbracketed list.
+fn list_end(p: P) -> bool {
+    if kind(p) == .Newline || kind(p) == .Close || kind(p) == .End { return true }
+    for s in [")", "]", "}", ":", "=", ";", "!", "in", "for"] { if sees(p, s) { return true } }
+    augmented(p)
+}
+
+/// `a, *b, c`: star_expressions.
+fn star_list(mut p: P) -> u32 fails { ah.pylex.Bad } {
+    let f = star_item(mut p)?
+    if !sees(p, ",") { return if (f & STARRED) != 0 { f & TARGET } else { f } }
+    let all = f
+    while eat(mut p, ",") {
+        if list_end(p) { break }
+        all &= star_item(mut p)? | STARRED
+    }
+    if (all & STARRED) != 0 { all & TARGET } else { all & (TARGET | DELETE) }
+}
+
+fn star_item(mut p: P) -> u32 fails { ah.pylex.Bad } {
+    if eat(mut p, "*") { return (bitor(mut p)? & TARGET) | STARRED }
+    expr(mut p)?
+}
+
+fn star_named_list(mut p: P, end: str) fails { ah.pylex.Bad } {
+    let first = sees(p, "*")
+    while true {
+        if eat(mut p, "*") { let _ = bitor(mut p)? } else { named(mut p)? }
+        if !eat(mut p, ",") { break }
+        first = false
+        if sees(p, end) { return }
+    }
+    if first { fail bad(p) }
+}
+
+fn expression(mut p: P) fails { ah.pylex.Bad } { let _ = expr(mut p)? }
+
+/// expression, or `name := expression`.
+fn named(mut p: P) fails { ah.pylex.Bad } { let _ = named_expr(mut p)? }
+
+fn named_expr(mut p: P) -> u32 fails { ah.pylex.Bad } {
+    if kind(p) == .Name && sees_at(p, p.i + 1, ":=") {
+        p.i += 2
+        expression(mut p)?
+        return 0
+    }
+    expr(mut p)?
+}
+
+fn expr(mut p: P) -> u32 fails { ah.pylex.Bad } {
+    enter(mut p)?
+    let f: u32 = 0
+    if eat(mut p, "lambda") {
+        params(mut p, ":", false)?
+        need(mut p, ":")?
+        expression(mut p)?
+    } else {
+        f = disjunction(mut p)?
+        if eat(mut p, "if") {
+            let _ = disjunction(mut p)?
+            need(mut p, "else")?
+            expression(mut p)?
+            f = 0
+        }
+    }
+    p.depth -= 1
+    f
+}
+
+fn disjunction(mut p: P) -> u32 fails { ah.pylex.Bad } {
+    let f = inversion(mut p)?
+    while eat(mut p, "and") || eat(mut p, "or") {
+        let _ = inversion(mut p)?
+        f = 0
+    }
+    f
+}
+
+fn inversion(mut p: P) -> u32 fails { ah.pylex.Bad } {
+    let plain_ = true
+    while eat(mut p, "not") { plain_ = false }
+    let f = bitor(mut p)?
+    while true {
+        if eat(mut p, "not") { need(mut p, "in")? } else if eat(mut p, "is") { let _ = eat(mut p, "not") } else if !(eat(mut p, "in") || eat(mut p, "==") || eat(mut p, "!=") || eat(mut p, "<") || eat(mut p, ">") || eat(mut p, "<=") || eat(mut p, ">=")) { break }
+        let _ = bitor(mut p)?
+        plain_ = false
+    }
+    if plain_ { f } else { 0 }
+}
+
+/// Everything from `|` down to a unary sign: precedence does not change what parses.
+fn bitor(mut p: P) -> u32 fails { ah.pylex.Bad } {
+    let f = factor(mut p)?
+    while kind(p) == .Op {
+        if !(eat(mut p, "|") || eat(mut p, "^") || eat(mut p, "&") || eat(mut p, "<<") || eat(mut p, ">>") || eat(mut p, "+") || eat(mut p, "-") || eat(mut p, "*") || eat(mut p, "/") || eat(mut p, "//") || eat(mut p, "%") || eat(mut p, "@")) { break }
+        let _ = factor(mut p)?
+        f = 0
+    }
+    f
+}
+
+fn factor(mut p: P) -> u32 fails { ah.pylex.Bad } {
+    let sign = false
+    while true {
+        while eat(mut p, "+") || eat(mut p, "-") || eat(mut p, "~") { sign = true }
+        let f = if eat(mut p, "await") {
+            let _ = primary(mut p)?
+            0
+        } else { primary(mut p)? }
+        if !eat(mut p, "**") { return if sign { 0 } else { f } }
+        sign = true
+    }
+    0
+}
+
+fn primary(mut p: P) -> u32 fails { ah.pylex.Bad } {
+    let f = atom(mut p)?
+    while kind(p) == .Op {
+        if eat(mut p, ".") {
+            name(mut p)?
+            f = TARGET | SINGLE | DELETE
+        } else if eat(mut p, "(") {
+            arguments(mut p, true)?
+            f = 0
+        } else if eat(mut p, "[") {
+            subscript(mut p)?
+            f = TARGET | SINGLE | DELETE
+        } else { break }
+    }
+    f
+}
+
+fn subscript(mut p: P) fails { ah.pylex.Bad } {
+    while true {
+        if eat(mut p, "*") { let _ = bitor(mut p)? } else {
+            let empty = sees(p, ":")
+            if !empty { named(mut p)? }
+            if sees(p, ":") {
+                if !empty && walrus_before(p) { fail bad(p) }
+                p.i += 1
+                if !sees(p, ":") && !sees(p, ",") && !sees(p, "]") { expression(mut p)? }
+                if eat(mut p, ":") && !sees(p, ",") && !sees(p, "]") { expression(mut p)? }
+            }
+        }
+        if !eat(mut p, ",") || sees(p, "]") { break }
+    }
+    need(mut p, "]")?
+}
+
+/// `a[x := 1:2]` is no slice.
+fn walrus_before(p: P) -> bool {
+    let i = p.i
+    let depth: u64 = 0
+    while i > 0 {
+        i -= 1
+        if sees_at(p, i, ")") || sees_at(p, i, "]") || sees_at(p, i, "}") { depth += 1 } else if sees_at(p, i, "(") || sees_at(p, i, "[") || sees_at(p, i, "{") {
+            if depth == 0 { return false }
+            depth -= 1
+        } else if depth == 0 && sees_at(p, i, ",") { return false } else if depth == 0 && sees_at(p, i, ":=") { return true }
+    }
+    false
+}
+
+/// A call's arguments after `(`. A lone generator may go without its own parentheses.
+fn arguments(mut p: P, call: bool) fails { ah.pylex.Bad } {
+    let keyed = false
+    let spread = false
+    let n: u64 = 0
+    while !sees(p, ")") {
+        n += 1
+        if eat(mut p, "**") {
+            expression(mut p)?
+            spread = true
+        } else if eat(mut p, "*") {
+            if spread { fail bad(p) }
+            expression(mut p)?
+            if call && n == 1 && is_comp(p) {
+                comprehension(mut p)?
+                return need(mut p, ")")?
+            }
+        } else if kind(p) == .Name && sees_at(p, p.i + 1, "=") {
+            p.i += 2
+            expression(mut p)?
+            keyed = true
+            if sees(p, "for") || sees(p, "async") { fail bad(p) }
+        } else {
+            if keyed || spread { fail bad(p) }
+            named(mut p)?
+            if sees(p, "for") || sees(p, "async") {
+                if n > 1 || !call { fail bad(p) }
+                comprehension(mut p)?
+                return need(mut p, ")")?
+            }
+        }
+        if !eat(mut p, ",") { break }
+    }
+    need(mut p, ")")?
+}
+
+fn comprehension(mut p: P) fails { ah.pylex.Bad } {
+    while sees(p, "for") || sees(p, "async") {
+        let _ = eat(mut p, "async")
+        need(mut p, "for")?
+        targets(mut p)?
+        need(mut p, "in")?
+        let _ = disjunction(mut p)?
+        while eat(mut p, "if") { let _ = disjunction(mut p)? }
+    }
+}
+
+fn is_comp(p: P) -> bool { sees(p, "for") || sees(p, "async") }
+
+fn atom(mut p: P) -> u32 fails { ah.pylex.Bad } {
+    match kind(p) {
+        .Name => {
+            p.i += 1
+            ANY
+        },
+        .Number => {
+            p.i += 1
+            0
+        },
+        .Text | .Bytes | .Open | .OpenTemplate => {
+            strings(mut p)?
+            0
+        },
+        .Keyword => {
+            if eat(mut p, "None") || eat(mut p, "True") || eat(mut p, "False") { 0 } else { fail bad(p) }
+        },
+        .Op => {
+            if eat(mut p, "...") { return 0 }
+            enter(mut p)?
+            let f: u32 = if eat(mut p, "(") { round(mut p)? } else if eat(mut p, "[") { square(mut p)? } else if eat(mut p, "{") {
+                braces(mut p)?
+                0
+            } else { fail bad(p) }
+            p.depth -= 1
+            f
+        },
+        _ => fail bad(p),
+    }
+}
+
+fn starred_or_named(mut p: P) -> u32 fails { ah.pylex.Bad } {
+    if eat(mut p, "*") { return (bitor(mut p)? & TARGET) | STARRED }
+    named_expr(mut p)?
+}
+
+fn round(mut p: P) -> u32 fails { ah.pylex.Bad } {
+    if eat(mut p, ")") { return TARGET | DELETE }
+    if sees(p, "yield") {
+        let _ = yielded(mut p)?
+        need(mut p, ")")?
+        return 0
+    }
+    let f = starred_or_named(mut p)?
+    if is_comp(p) {
+        comprehension(mut p)?
+        need(mut p, ")")?
+        return 0
+    }
+    if eat(mut p, ")") {
+        if (f & STARRED) != 0 { fail bad(p) }
+        return f
+    }
+    rest(mut p, f, ")")?
+}
+
+fn square(mut p: P) -> u32 fails { ah.pylex.Bad } {
+    if eat(mut p, "]") { return TARGET | DELETE }
+    let f = starred_or_named(mut p)?
+    if is_comp(p) {
+        comprehension(mut p)?
+        need(mut p, "]")?
+        return 0
+    }
+    if eat(mut p, "]") { return if (f & STARRED) != 0 { f & TARGET } else { f & (TARGET | DELETE) } }
+    rest(mut p, f, "]")?
+}
+
+fn rest(mut p: P, f: u32, end: str) -> u32 fails { ah.pylex.Bad } {
+    let all = f & (TARGET | DELETE)
+    while eat(mut p, ",") {
+        if sees(p, end) { break }
+        all &= starred_or_named(mut p)?
+    }
+    need(mut p, end)?
+    all
+}
+
+fn pair(mut p: P) fails { ah.pylex.Bad } {
+    if eat(mut p, "**") {
+        let _ = bitor(mut p)?
+        return
+    }
+    expression(mut p)?
+    need(mut p, ":")?
+    expression(mut p)?
+}
+
+fn braces(mut p: P) fails { ah.pylex.Bad } {
+    if eat(mut p, "}") { return }
+    let dict = sees(p, "**")
+    if !dict {
+        let f = starred_or_named(mut p)?
+        if (f & STARRED) == 0 && !walrus_before(p) && eat(mut p, ":") {
+            expression(mut p)?
+            dict = true
+        }
+    } else { pair(mut p)? }
+    if is_comp(p) {
+        comprehension(mut p)?
+        return need(mut p, "}")?
+    }
+    while eat(mut p, ",") {
+        if sees(p, "}") { break }
+        if dict { pair(mut p)? } else { let _ = starred_or_named(mut p)? }
+    }
+    need(mut p, "}")?
+}
+
+/// Adjacent string literals. Bytes go only with bytes, templates only with templates.
+fn strings(mut p: P) fails { ah.pylex.Bad } {
+    let family: u64 = 0
+    while true {
+        let k = kind(p)
+        let mine: u64 = if k == .Bytes { 1 } else if k == .OpenTemplate { 2 } else if k == .Text || k == .Open { 3 } else { 0 }
+        if mine == 0 { break }
+        if family != 0 && family != mine { fail bad(p) }
+        family = mine
+        p.i += 1
+        if k == .Open || k == .OpenTemplate {
+            while kind(p) != .Close { live_field(mut p)? }
+            p.i += 1
+        }
+    }
+    if family == 0 { fail bad(p) }
+}
+
+fn live_field(mut p: P) fails { ah.pylex.Bad } {
+    enter(mut p)?
+    need(mut p, "{")?
+    let _ = value(mut p)?
+    let _ = eat(mut p, "=")
+    if eat(mut p, "!") {
+        // The conversion follows its mark directly.
+        if p.toks[p.i].from != p.toks[p.i - 1].to || !(eat(mut p, "r") || eat(mut p, "s") || eat(mut p, "a")) { fail bad(p) }
+    }
+    if eat(mut p, ":") { while sees(p, "{") { live_field(mut p)? } }
+    need(mut p, "}")?
+    p.depth -= 1
+}
+
+test "accepts and refuses like cpython" {
+    let good: Vec<str> = [
+        "", "x = 1\n", "a, *b = c = 1, 2", "def f(a, /, b=1, *, c, **k) -> int: pass", "if x:\n  y\nelif z: pass\nelse:\n\tq",
+        "f(*a, b=1, **c)", "[x for x, y in z if x if y]", "with (a as b, c): pass", "with (a, b) as c: pass", "x[1:2, ::3, *a]",
+        "match x:\n  case [1, *r] | {'a': b, **k} if r: pass\n  case P(x, y=1) as z: pass", "match = 1; match.x", "f'{x!r:>{w}} {{}} {a[\"b\"]}'",
+        "type X[T: int = str] = list[T]", "async def f():\n  async with a: await b", "print(f\"{x = }\")", "lambda *a, k=1: (yield)", "try: pass\nexcept* A as e: pass",
+        "from . import (a, b as c,)", "x: int = 5", "(a.b): int", "1if x else 2", "del (a, [b]), c.d", "@a.b\nclass C(D, m=E): pass",
+    ]
+    for s in good { assert parses(s) }
+    let bad_: Vec<str> = [
+        "x = = 1", "def f(:", "f() = 1", "if x\n  y", "print 'a'", "(a", "a)", "x = 'a", "  x", "if x:\ny", "def f(a=1, b): pass", "f(a=1, b)", "a + 1 = 2",
+        "(*a)", "f(x for x in y, 1)", "try: pass", "0777", "1abc", "b'\u{e9}'", "f'{'", "f'}'", "f'{}'", "'\\x1'", "from a import", "class: pass", "x := 1", "del f()",
+        "None = 1", "for x+1 in y: pass", "if x:\n    a\n  b", "a if b", "'a' b'c'", "return return", "import a.b.", "'d'\nfrom __future__ import annotations\nfrom __future__ import nope",
+    ]
+    for s in bad_ { assert !parses(s) }
+}

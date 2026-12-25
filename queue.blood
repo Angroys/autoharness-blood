@@ -1,0 +1,154 @@
+/// The queue of staged proposals, one file per run, and who may still be writing to it.
+namespace ah.queue
+
+/// Key of the marker that stands for a line that is no JSON object.
+pub const UNREADABLE: str = "unreadable"
+
+fn dir(cx: ah.config.Ctx) -> str needs { ah.os.World } fails { ah.os.Exc } { ah.os.join(ah.layer.state_dir(cx, ah.config.PROJECT)?, "intents") }
+
+fn file(cx: ah.config.Ctx, run: str, suffix: str) -> str needs { ah.os.World } fails { ah.os.Exc } {
+    if !ah.layer.safe_id(run) { fail ah.os.value("unsafe run id: ${ah.text.repr(run)}") }
+    ah.os.join(dir(cx)?, "$run.$suffix")
+}
+
+pub fn append(cx: ah.config.Ctx, run: str, intent: ah.json.J) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let p = file(cx, run, "jsonl")?
+    ah.os.mkdirs(ah.os.parent(p))?
+    let owner = owner_path(cx, run)?
+    if !ah.os.exists(owner) {
+        append_locked(p, intent)?
+        return
+    }
+    let lk = ah.os.lock(owner_lock(owner))?
+    defer ah.os.unlock(move lk)
+    enlist(owner)?
+    append_locked(p, intent)?
+}
+
+fn append_locked(p: str, intent: ah.json.J) needs { ah.os.World } fails { ah.os.Exc } {
+    let lk = ah.os.lock("$p.lock")?
+    defer ah.os.unlock(move lk)
+    ah.os.append_line(p, ah.json.raw(intent))?
+}
+
+fn decode(text: str) -> Vec<ah.json.J> {
+    let out: Vec<ah.json.J> = []
+    for line in text.split("\n") {
+        if ah.text.blank(line) { continue }
+        let v = try { ah.json.parse(line)? } catch { _ => ah.json.J.Null }
+        if v.is_obj() { out.push(v) } else {
+            let bad = ah.json.obj()
+            bad.set(UNREADABLE, ah.json.text(ah.text.head(line, 200)))
+            out.push(bad)
+        }
+    }
+    out
+}
+
+/// Whether a queue or a claimed batch still waits.
+pub fn pending(cx: ah.config.Ctx, run: str) -> bool needs { ah.os.World } fails { ah.os.Exc } {
+    ah.os.exists(file(cx, run, "jsonl")?) || ah.os.exists(file(cx, run, "draining")?)
+}
+
+/// The same question about the state directory `state`.
+pub fn pending_in(state: str, run: str) -> bool needs { ah.os.World } { ah.os.exists("$state/intents/$run.jsonl") || ah.os.exists("$state/intents/$run.draining") }
+
+/// Claims the run's queue by renaming it, so later appends start a new one. A claim that a crashed
+/// drain left is taken up first.
+pub fn take(cx: ah.config.Ctx, run: str) -> Vec<ah.json.J> needs { ah.os.World } fails { ah.os.Exc } {
+    let p = file(cx, run, "jsonl")?
+    let claimed = file(cx, run, "draining")?
+    let lk = ah.os.lock("$p.lock")?
+    defer ah.os.unlock(move lk)
+    if !ah.os.exists(claimed) {
+        if !ah.os.exists(p) { return [] }
+        ah.os.rename(p, claimed)?
+    }
+    decode(ah.os.read_lossy(claimed)?)
+}
+
+/// Forgets the claimed batch once all of it is accounted for.
+pub fn drop_claim(cx: ah.config.Ctx, run: str) needs { ah.os.World } fails { ah.os.Exc } {
+    let claimed = file(cx, run, "draining")?
+    if ah.os.exists(claimed) { ah.os.unlink(claimed)? }
+}
+
+/// Puts a claimed batch back, ahead of what was appended meanwhile.
+pub fn release(cx: ah.config.Ctx, run: str) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let p = file(cx, run, "jsonl")?
+    let claimed = file(cx, run, "draining")?
+    let lk = ah.os.lock("$p.lock")?
+    defer ah.os.unlock(move lk)
+    if !ah.os.exists(claimed) { return }
+    let text = ah.os.read_lossy(claimed)?
+    if ah.os.exists(p) { text = "$text\n${ah.os.read_lossy(p)?}" }
+    let out: str = ""
+    for line in text.split("\n") {
+        if ah.text.blank(line) { continue }
+        out.push(line)
+        out.push("\n")
+    }
+    ah.os.write_text(p, out)?
+    ah.os.unlink(claimed)?
+}
+
+/// Held by the process that started a run, for as long as it will drain the run itself.
+pub fn live_lock(cx: ah.config.Ctx, run: str) -> str needs { ah.os.World } fails { ah.os.Exc } { file(cx, run, "live")? }
+
+/// Runs with something left to land.
+pub fn orphans(cx: ah.config.Ctx) -> Vec<str> needs { ah.os.World } fails { ah.os.Exc } {
+    let d = dir(cx)?
+    let out: Vec<str> = []
+    for n in ah.os.list_or_empty(d) {
+        for end in [".jsonl", ".draining"] {
+            if n.ends_with(end) && n != end {
+                let run = n[0..n.len() - end.len()].clone()
+                if !ah.text.contains(out, run) { out.push(run) }
+            }
+        }
+    }
+    out.sort_unstable()
+    out
+}
+
+// --- owners ---
+
+pub fn owner_path(cx: ah.config.Ctx, run: str) -> str needs { ah.os.World } fails { ah.os.Exc } { owner_under(ah.layer.state_dir(cx, ah.config.PROJECT)?, run)? }
+
+fn owner_under(state: str, run: str) -> str fails { ah.os.Exc } {
+    if !ah.layer.safe_id(run) { fail ah.os.value("unsafe run id: ${ah.text.repr(run)}") }
+    ah.os.join(state, "run_owners/$run.json")
+}
+
+pub fn owner_lock(p: str) -> str { "${p[0..p.len() - 5].clone()}.lock" }
+pub fn write_owner(p: str, owner: ah.json.J) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } { ah.os.write_text(p, ah.json.compact(owner))? }
+
+fn version_one(owner: ah.json.J) -> bool { match owner.get("version") { .Some(v) => v is .Int(n) && n == 1, .None => false } }
+
+/// The process groups that wrote to the run, `None` when the record is damaged.
+pub fn groups(owner: ah.json.J) -> Option<Vec<i64>> {
+    if !version_one(owner) { return .None }
+    let out: Vec<i64> = []
+    match owner.get("process_groups") {
+        .Some(v) => match v {
+            .Arr(xs) => { for x in xs { if x is .Int(n) && n > 0 { out.push(n) } else { return .None } } },
+            _ => {},
+        },
+        .None => {},
+    }
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+/// Adds this process's group to a tracked run's writers before it appends.
+fn enlist(p: str) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let owner = ah.os.read_json(p)?
+    if (owner.str_of("status") ?? "") != "active" { fail ah.os.error_with(std.os.EPIPE, "tracked run has completed or invalid ownership") }
+    let known = groups(owner) ?? fail ah.os.error_with(std.os.EINVAL, "tracked run has invalid writer groups")
+    let me = ah.os.Posix.getpgrp().to_i64()
+    for g in known { if g == me { return } }
+    let all: Vec<ah.json.J> = []
+    for g in known { all.push(ah.json.J.Int(g)) }
+    all.push(ah.json.J.Int(me))
+    owner.set("process_groups", ah.json.J.Arr(all))
+    write_owner(p, owner)?
+}

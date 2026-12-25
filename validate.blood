@@ -1,0 +1,276 @@
+/// The gate a proposal must pass: safety, structure, provenance, completeness, no repository details
+/// in a global skill, and only skills this program wrote.
+namespace ah.validate
+
+pub struct Finding { pub family: str, pub detail: str }
+
+pub fn finding(family: str, detail: str) -> Finding { Finding { family: family.clone(), detail: detail.clone() } }
+
+fn matches(pattern: str, s: str) -> bool {
+    let w = ah.re.Work.new()
+    ah.re.compile(pattern, false).found(s, mut w)
+}
+
+pub fn description(cfg: ah.config.Cfg, desc: str, mut out: Vec<Finding>) {
+    let n = ah.text.length(desc).to_i64()
+    let max = cfg.index_desc_max
+    if n > max {
+        out.push(finding("description", "description is $n chars — a new skill must fit the $max-char index budget (one sentence, trigger first, ends with a period). The session-start index truncates longer descriptions to ${max - 3} chars + '...', which destroys the routing signal. Move the detail into the body"))
+    }
+    if !ah.front.has_cue(desc) {
+        out.push(finding("trigger", "description has no trigger cue: add 'use when …' and/or a literal phrase the user would type — an abstract topic-label never fires"))
+    }
+}
+
+/// The directory name, the declared name and the prefix must agree.
+pub fn names(cfg: ah.config.Cfg, action: str, name: ah.json.J, body: ah.json.J, mut out: Vec<Finding>) {
+    if action == "create" && cfg.prefix.len() > 0 && !(if name.truthy() { name.show() } else { "" }).starts_with(cfg.prefix) {
+        out.push(finding("prefix", "skill name must start with ${ah.text.repr(cfg.prefix)}, e.g. ${cfg.prefix}${name.show()}"))
+    }
+    if action != "create" && action != "update" { return }
+    if body is .Str(b) {
+        let declared = ah.front.fields_or_none(b).text("name")
+        let same = name is .Str(n) && n == declared
+        if declared.len() > 0 && !same { out.push(finding("structure", "frontmatter name ${ah.text.repr(declared)} must equal the skill name ${name.repr()}")) }
+    }
+}
+
+fn evidence_denied(rel: str, mut out: Vec<Finding>) {
+    if rel.starts_with(ah.layer.EVIDENCE) { out.push(finding("files", "$rel: promoter-materialized evidence slices are off-limits to intents")) }
+}
+
+pub fn remove_path(path: ah.json.J, mut out: Vec<Finding>) {
+    match path {
+        .Str(rel) => {
+            try {
+                ah.layer.check_subfile(rel, false)?
+                evidence_denied(rel, mut out)
+            } catch { e => out.push(finding("files", e.msg)) }
+        },
+        _ => out.push(finding("files", "unsafe subfile path: ${path.repr()}")),
+    }
+}
+
+/// The carried subfiles. Only a name being created is held to the limits for new names.
+pub fn carried(files: ah.json.J, base: Option<str>, creating: bool, mut out: Vec<Finding>) needs { ah.os.World } fails { ah.os.Exc } {
+    let xs: view Vec<ah.json.Pair> = match files {
+        .Null => return,
+        .Obj(ps) => ps,
+        _ => {
+            out.push(finding("files", "files must be a map of relative path -> content"))
+            return
+        },
+    }
+    if xs.len() > ah.config.MAX_FILES { out.push(finding("files", "more than ${ah.config.MAX_FILES} subfiles")) }
+    let total: u64 = 0
+    for i in 0..xs.len() {
+        let rel = xs[i].key.clone()
+        let fresh = creating || (base is .Some(b) && !ah.os.exists(ah.os.join(b, rel)))
+        let bad: Option<str> = try {
+            ah.layer.check_subfile(rel, fresh)?
+            .None
+        } catch { e => .Some(e.msg.clone()) }
+        if bad is .Some(msg) {
+            out.push(finding("files", msg))
+            continue
+        }
+        if xs[i].val is .Str(content) {
+            evidence_denied(rel, mut out)
+            ah.os.encodable(content)?
+            total += content.len()
+            if content.len() > ah.config.MAX_FILE_BYTES { out.push(finding("files", "$rel exceeds ${ah.config.MAX_FILE_BYTES} bytes")) }
+        } else { out.push(finding("files", "$rel: content must be a string")) }
+    }
+    if total > ah.config.MAX_FILES_TOTAL_BYTES { out.push(finding("files", "subfiles exceed ${ah.config.MAX_FILES_TOTAL_BYTES} bytes total")) }
+}
+
+/// Paths under the allowed directories that the text mentions. A sentence's final full stop is not
+/// part of a path that exists without it.
+pub fn references(body: str, base: str, files: ah.json.J) -> Vec<str> needs { ah.os.World } {
+    let out: Vec<str> = []
+    let root = ah.os.resolve(base)
+    let spans = ah.front.code_spans(body)
+    let re = ah.re.compile(r"(?<![A-Za-z0-9_./-])(?:\./)?(?:scripts|templates|assets|references)/[A-Za-z0-9._/-]+", false)
+    let w = ah.re.Work.new()
+    let at: u64 = 0
+    while re.search(body, at, mut w) is .Some(m) {
+        at = m.end
+        let ref_ = body[m.start..m.end].clone()
+        if ref_.starts_with("./") { ref_ = ref_[2..].clone() }
+        if !ah.os.within(ah.os.resolve(ah.os.join(base, ref_)), root) { continue }
+        let code = false
+        for s in spans { if s.0 <= m.start && m.start < s.1 { code = true } }
+        if !code && ref_.ends_with(".") && !files.has_key(ref_) && !ah.os.is_file(ah.os.join(base, ref_)) {
+            let short = ah.text.rstrip(ref_, '.')
+            let p = ah.os.join(base, short)
+            if ah.os.within(ah.os.resolve(p), root) && (files.has_key(short) || ah.os.is_file(p)) { ref_ = short }
+        }
+        if !ah.text.contains(out, ref_) { out.push(ref_) }
+    }
+    out
+}
+
+fn skill_name(s: str) -> bool {
+    let b: [u8] = s
+    let dashes: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '-' {
+            if i == 0 || i + 1 == b.len() || b[i - 1] == '-' { return false }
+            dashes += 1
+        } else if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { return false }
+    }
+    dashes > 0
+}
+
+/// Backticked names of other skills must resolve, or a session follows them to nothing.
+fn pointers(cx: ah.config.Ctx, body: str, own: str, mut out: Vec<Finding>) needs { ah.os.World } fails { ah.os.Exc } {
+    let cue = ah.re.compile(r"(?i)\b(?:see|per|follow)\b[^\n`]{0,40}$", false)
+    let w = ah.re.Work.new()
+    let b: [u8] = body
+    for s in ah.front.code_spans(body) {
+        let name = body[s.0..s.1].clone()
+        if !skill_name(name) { continue }
+        let from = s.0
+        for _ in 0..49 { if from > 0 { from = ah.text.before(b, from) } }
+        let hinted = cue.found(ah.text.rstrip(body[from..s.0].clone(), '`'), mut w)
+        if !hinted {
+            let archived = false
+            for l in cx.layers() { if ah.os.is_dir(ah.os.join(ah.layer.archive_dir(cx, l)?, name)) { archived = true } }
+            if !archived { continue }
+        }
+        if name == own { continue }
+        let live = try { ah.store.find(cx, name)?.is_some() } catch { e => if e.is_value() { true } else { fail e } }
+        if !live { out.push(finding("structure", "referenced skill $name does not exist")) }
+    }
+}
+
+fn escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * 2)
+    let b: [u8] = s
+    for c in b {
+        if c < 128 && !std.text.is_ascii_alnum(c) && c != '_' { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    out.into_str_lossy()
+}
+
+/// `base` is where the skill lives, `None` while it is only being staged.
+pub fn structure(mut cx: ah.config.Ctx, body: str, base: Option<str>, files: ah.json.J, own: str, mut out: Vec<Finding>) needs { ah.os.World } fails { ah.os.Exc } {
+    let f = ah.front.fields(body) ?? {
+        out.push(finding("structure", "missing/invalid frontmatter"))
+        return
+    }
+    if f.text("name").len() == 0 { out.push(finding("structure", "missing name")) }
+    if f.text("description").len() == 0 { out.push(finding("structure", "missing description")) }
+    if f.get("category") is .Some(cat) {
+        let one = if cat.ends_with("\n") { cat[0..cat.len() - 1].clone() } else { cat.clone() }
+        if !ah.layer.safe_segment(one) { out.push(finding("category", "category ${ah.text.repr(cat)} must be a single safe segment (letters/digits/._-)")) }
+    }
+    if base is .Some(dir) {
+        python(body, dir, files, mut out)?
+        for r in references(body, dir, files) {
+            if !files.has_key(r) && !ah.os.is_file(ah.os.join(dir, r)) { out.push(finding("structure", "referenced $r neither carried in intent nor live")) }
+        }
+        pointers(cx, body, own, mut out)?
+    }
+    if files is .Obj(xs) {
+        for i in 0..xs.len() {
+            let rel = xs[i].key.clone()
+            if !matches("(?<![A-Za-z0-9_./-])(?:\\./|\\$$\\{CLAUDE_SKILL_DIR\\}/)?${escape(rel)}(?![A-Za-z0-9_/-])(?!\\.[A-Za-z0-9_])", body) {
+                out.push(finding("structure", "carried subfile $rel not referenced in SKILL.md body"))
+            }
+        }
+    }
+}
+
+/// Every Python file the text names must stay inside the skill and parse.
+fn python(body: str, dir: str, files: ah.json.J, mut out: Vec<Finding>) needs { ah.os.World } fails { ah.os.Exc } {
+    let root = ah.os.resolve(dir)
+    let re = ah.re.compile(r"(?<![\w./:-])[\w./-]+\.py", false)
+    let w = ah.re.Work.new()
+    let seen: Vec<str> = []
+    let at: u64 = 0
+    while re.search(body, at, mut w) is .Some(m) {
+        at = m.end
+        let r = body[m.start..m.end].clone()
+        if ah.text.contains(seen, r) { continue }
+        seen.push(r.clone())
+        let p = ah.os.join(dir, r)
+        if !ah.os.within(ah.os.resolve(p), root) {
+            out.push(finding("structure", "referenced $r escapes the skill directory"))
+            continue
+        }
+        let source = files.str_of(r)
+        if source.is_none() && !ah.os.is_file(p) { continue }
+        let text = match source {
+            .Some(s) => s,
+            .None => try { ah.os.read_text(p)? } catch { e => {
+                if e.is_unicode() {
+                    out.push(finding("structure", "referenced $r could not be read: ${e.msg}"))
+                    continue
+                }
+                fail ah.os.Exc { cls: e.cls.clone(), msg: e.msg.clone(), errno: e.errno, retry: true }
+            } },
+        }
+        if ah.text.surrogate_at(text).is_some() { out.push(finding("structure", "referenced $r could not be read")) }
+        else if !ah.pysyntax.parses(text) { out.push(finding("structure", "referenced $r has syntax error")) }
+    }
+}
+
+fn blank_at(intent: ah.json.J, key: str) -> bool { match intent.str_of(key) { .Some(s) => ah.text.blank(s), .None => true } }
+
+/// Everything wrong with landing `body` for `intent`; nothing wrong means it may land. `created`
+/// says whether the live skill is ours, `None` when there is none.
+pub fn validate(mut cx: ah.config.Ctx, intent: ah.json.J, shaped: ah.json.J, level: str, created: Option<bool>, base: str) -> Vec<Finding> needs { ah.os.World } fails { ah.os.Exc } {
+    let out: Vec<Finding> = []
+    let action = intent.str_of("action") ?? ""
+    names(cx.cfg, action, intent.member("name"), shaped, mut out)
+    let files = intent.member("files")
+    if !files.is_null() && !files.is_obj() {
+        carried(files, .None, false, mut out)?
+        files = ah.json.J.Null
+    }
+    if !shaped.is_null() && !shaped.is_str() { out.push(finding("structure", "body must be a string")) }
+    if shaped is .Str(body) { content(mut cx, intent, action, body, files, level, base, mut out)? }
+    if action == "remove_file" { remove_path(intent.member("path"), mut out) }
+    if blank_at(intent, "reason") || blank_at(intent, "evidence") { out.push(finding("led", "intent missing reason/evidence")) }
+    let modify = action == "update" || action == "patch" || action == "remove_file" || action == "delete"
+    if modify && !(created ?? false) { out.push(finding("self_produced", "target live skill not created_by:agent")) }
+    if action == "create" && !(created ?? true) { out.push(finding("self_produced", "create would overwrite a skill not created_by:agent")) }
+    out
+}
+
+fn dangers(mut cx: ah.config.Ctx, s: str, mut out: Vec<Finding>) {
+    let hits = cx.rules.scan(s)
+    if hits.len() > 0 { out.push(finding("safety", ah.text.joined(hits, ", "))) }
+    let secrets = cx.rules.secret_hits(s)
+    if secrets.len() > 0 { out.push(finding("secret", ah.text.joined(secrets, ", "))) }
+}
+
+const ABSOLUTE: str = r"(?:/home/|/Users/|/root/)[^\s`)\]]+|[A-Za-z]:\\[^\s`)\]]+"
+
+fn content(mut cx: ah.config.Ctx, intent: ah.json.J, action: str, body: str, files: ah.json.J, level: str, base: str, mut out: Vec<Finding>) needs { ah.os.World } fails { ah.os.Exc } {
+    dangers(mut cx, body, mut out)
+    structure(mut cx, body, .Some(base.clone()), files, intent.str_of("name") ?? "", mut out)?
+    carried(files, .Some(base.clone()), action == "create", mut out)?
+    if matches(r"\b(TODO|FIXME|XXX):|<(?:TODO|FIXME|XXX|TBD|PLACEHOLDER|REPLACE[_ ]?ME|INSERT[_ ]?HERE|FILL[_ ]?IN)>", body) { out.push(finding("completeness", "contains TODO/placeholder")) }
+    let n = ah.front.body_lines(body).to_i64()
+    if n == 0 { out.push(finding("completeness", "skill body is empty")) }
+    if action == "create" || action == "update" {
+        let max = cx.cfg.body_max_lines
+        if n > max { out.push(finding("altitude", "body is $n non-blank lines (> $max); state the rule, move detail to references/")) }
+        let desc = ah.front.fields_or_none(body).text("description")
+        if desc.len() > 0 { description(cx.cfg, desc, mut out) }
+    }
+    let local = level == ah.config.GLOBAL && matches(ABSOLUTE, body)
+    if files is .Obj(xs) {
+        for i in 0..xs.len() {
+            if xs[i].val is .Str(text) {
+                dangers(mut cx, text, mut out)
+                if level == ah.config.GLOBAL && matches(ABSOLUTE, text) { local = true }
+            }
+        }
+    }
+    if local { out.push(finding("global_repo_agnostic", "names a path of one machine")) }
+}

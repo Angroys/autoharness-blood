@@ -1,0 +1,746 @@
+/// A backtracking matcher for the regular expressions of the original's rule set, with the
+/// meaning Python's `re` gives them: Unicode classes, `(?i)`, lazy and possessive repeats,
+/// lookahead, one-character lookbehind and one named group (`key`).
+///
+/// `pkg/regex` gives a different answer in the cases that matter here: its backtracking engine
+/// works on bytes and answers "no match" when its step budget runs out, which would let a secret
+/// through.
+namespace ah.re
+
+@derive(Copy)
+enum Item {
+    Range { lo: u32, hi: u32 }
+    Digit { yes: bool }
+    Space { yes: bool }
+    Word { yes: bool }
+}
+
+/// A character class. ASCII is answered from two masks, everything else from the items.
+struct Class { lo: u64, hi: u64, items: Vec<Item>, neg: bool, fold: bool, ascii_only: bool }
+
+@derive(Copy, Eq)
+enum Mode { Greedy, Lazy, Atomic }
+
+enum Node {
+    Byte(u8)
+    Set(u64)
+    Cat(Vec<Node>)
+    Alt(Vec<Node>)
+    Rep { of: Vec<Node>, min: u64, max: u64, mode: Mode }
+    Key(Vec<Node>)
+    Ahead { of: Vec<Node>, neg: bool }
+    Behind { set: u64, neg: bool }
+    Boundary
+    End
+}
+
+@derive(Copy)
+enum Ins {
+    Byte(u8)
+    Set(u64)
+    Rep { set: u64, min: u64, max: u64, mode: Mode }
+    /// Try `a`, then `b`.
+    Split { a: u64, b: u64 }
+    Jump(u64)
+    KeyEnd
+    Ahead { next: u64, neg: bool }
+    Atomic { next: u64 }
+    Behind { set: u64, neg: bool }
+    Boundary
+    End
+    CountStart(u64)
+    /// A counted repeat too long to unroll: the body follows, `out` is past it.
+    Count { slot: u64, min: u64, max: u64, lazy: bool, out: u64 }
+    CountBody(u64)
+    Match
+}
+
+const MANY: u64 = 0xFFFF_FFFF
+
+pub struct Re {
+    code: Vec<Ins>
+    sets: Vec<Class>
+    slots: u64
+    pub has_key: bool
+    /// Bytes a match can start with.
+    first: Vec<bool>
+    /// Bytes every match holds, and how far from its start they can begin (`None`: anywhere).
+    need: Vec<u8>
+    reach: Option<u64>
+}
+
+@derive(Copy)
+pub struct Match { pub start: u64, pub end: u64, pub key_end: u64 }
+
+@derive(Copy)
+struct Back { pc: u64, pos: u64, trail: u64, floor: u64, set: u64, kind: u8 }
+
+/// Buffers that searches reuse.
+pub struct Work { stack: Vec<Back>, trail: Vec<(u64, u64)>, slots: Vec<u64>, key_end: u64 }
+
+pub fn Work.new() -> Work { Work { stack: [], trail: [], slots: [], key_end: 0 } }
+
+// --- classes ---
+
+fn ascii_bit(c: Class, x: u32) -> bool {
+    if x < 64 { (c.lo >> x.to_u64()) & 1 == 1 } else { (c.hi >> (x - 64).to_u64()) & 1 == 1 }
+}
+
+fn item_has(it: Item, c: u32) -> bool {
+    match it {
+        .Range { lo, hi } => c >= lo && c <= hi,
+        .Digit { yes } => ah.text.is_decimal(c) == yes,
+        .Space { yes } => ah.text.is_space(c) == yes,
+        .Word { yes } => (c == '_' || ah.text.is_alnum(c)) == yes,
+    }
+}
+
+fn items_have(items: [Item], c: u32) -> bool {
+    for it in items { if item_has(it, c) { return true } }
+    false
+}
+
+/// The ASCII letter that a non-ASCII character equals when case is ignored.
+fn folded(c: u32) -> u32 {
+    if c == 0x130 || c == 0x131 { return 'i' }
+    if c == 0x17F { return 's' }
+    if c == 0x212A { return 'k' }
+    0
+}
+
+fn close_class(items: Vec<Item>, neg: bool, fold: bool) -> Class {
+    let c = Class { lo: 0, hi: 0, items: items.clone(), neg, fold, ascii_only: !neg }
+    let x: u32 = 0
+    while x < 128 {
+        let hit = items_have(items, x)
+        if !hit && fold {
+            if x >= 'a' && x <= 'z' { hit = items_have(items, x - 32) }
+            if x >= 'A' && x <= 'Z' { hit = items_have(items, x + 32) }
+        }
+        if hit != neg {
+            if x < 64 { c.lo |= 1u64 << x.to_u64() } else { c.hi |= 1u64 << (x - 64).to_u64() }
+        }
+        x += 1
+    }
+    for it in items {
+        match it {
+            .Range { hi, .. } => { if hi > 127 { c.ascii_only = false } },
+            _ => { c.ascii_only = false },
+        }
+    }
+    if fold { c.ascii_only = false }
+    c
+}
+
+/// The width of the character at `i` if it is in the class, else 0.
+@inline
+fn step(c: Class, b: [u8], i: u64) -> u64 {
+    if i >= b.len() { return 0 }
+    let x = b[i]
+    if x < 128 { return if ascii_bit(c, x.to_u32()) { 1 } else { 0 } }
+    if c.ascii_only { return 0 }
+    let p = ah.text.at(b, i)
+    let hit = items_have(c.items, p.c)
+    if !hit && c.fold {
+        let f = folded(p.c)
+        if f != 0 { hit = items_have(c.items, f) || items_have(c.items, f - 32) }
+    }
+    if hit != c.neg { p.n } else { 0 }
+}
+
+// --- parsing ---
+
+struct Parser { src: Vec<u8>, i: u64, fold: bool, sets: Vec<Class>, key: bool }
+
+fn more(p: Parser) -> bool { p.i < p.src.len() }
+fn peek(p: Parser) -> u8 { if p.i < p.src.len() { p.src[p.i] } else { 0 } }
+fn ahead(p: Parser, s: str) -> bool { p.i + s.len() <= p.src.len() && std.bytes.eq(p.src.view_of()[p.i..p.i + s.len()], s) }
+
+fn eat(mut p: Parser, s: str) -> bool {
+    if !ahead(p, s) { return false }
+    p.i += s.len()
+    true
+}
+
+fn add_set(mut p: Parser, items: Vec<Item>, neg: bool) -> u64 {
+    p.sets.push(close_class(items, neg, p.fold))
+    p.sets.len() - 1
+}
+
+fn alternatives(mut p: Parser) -> Node {
+    let alts: Vec<Node> = [sequence(mut p)]
+    while eat(mut p, "|") { alts.push(sequence(mut p)) }
+    if alts.len() == 1 { Node.Cat(alts) } else { Node.Alt(alts) }
+}
+
+fn sequence(mut p: Parser) -> Node {
+    let out: Vec<Node> = []
+    while more(p) && peek(p) != '|' && peek(p) != ')' {
+        let n = atom(mut p)
+        out.push(repeated(mut p, move n))
+    }
+    Node.Cat(out)
+}
+
+fn number_in(mut p: Parser) -> Option<u64> {
+    let from = p.i
+    let v: u64 = 0
+    while peek(p) >= '0' && peek(p) <= '9' {
+        v = v * 10 + (peek(p) - '0').to_u64()
+        p.i += 1
+    }
+    if p.i == from { .None } else { .Some(v) }
+}
+
+fn repeated(mut p: Parser, move n: Node) -> Node {
+    let min: u64 = 0
+    let max = MANY
+    if eat(mut p, "*") {} else if eat(mut p, "+") { min = 1 } else if eat(mut p, "?") { max = 1 } else if peek(p) == '{' {
+        let back = p.i
+        p.i += 1
+        let lo = number_in(mut p)
+        let hi = lo
+        if eat(mut p, ",") { hi = .Some(number_in(mut p) ?? MANY) }
+        if lo.is_none() || !eat(mut p, "}") {
+            // A brace that opens no repeat is an ordinary character.
+            p.i = back
+            return n
+        }
+        min = lo ?? 0
+        max = hi ?? MANY
+    } else { return n }
+    let mode = if eat(mut p, "?") { Mode.Lazy } else if eat(mut p, "+") { Mode.Atomic } else { Mode.Greedy }
+    Node.Rep { of: [n], min, max, mode }
+}
+
+fn escape(mut p: Parser) -> Option<Item> {
+    let c = peek(p)
+    let it: Item = if c == 'd' { .Digit { yes: true } } else if c == 'D' { .Digit { yes: false } } else if c == 's' { .Space { yes: true } } else if c == 'S' { .Space { yes: false } } else if c == 'w' { .Word { yes: true } } else if c == 'W' { .Word { yes: false } } else { return .None }
+    p.i += 1
+    .Some(it)
+}
+
+fn literal(mut p: Parser) -> u32 {
+    let q = ah.text.at(p.src, p.i)
+    p.i += q.n
+    if q.c == 'n' { 10 } else if q.c == 't' { 9 } else if q.c == 'r' { 13 } else { q.c }
+}
+
+fn class_node(mut p: Parser) -> Node {
+    let neg = eat(mut p, "^")
+    let items: Vec<Item> = []
+    let start = p.i
+    while more(p) && (peek(p) != ']' || p.i == start) {
+        let lo: u32 = 0
+        if eat(mut p, "\\") {
+            if escape(mut p) is .Some(it) {
+                items.push(it)
+                continue
+            }
+            lo = literal(mut p)
+        } else {
+            let q = ah.text.at(p.src, p.i)
+            p.i += q.n
+            lo = q.c
+        }
+        let hi = lo
+        if peek(p) == '-' && p.i + 1 < p.src.len() && p.src[p.i + 1] != ']' {
+            p.i += 1
+            if eat(mut p, "\\") { hi = literal(mut p) } else {
+                let q = ah.text.at(p.src, p.i)
+                p.i += q.n
+                hi = q.c
+            }
+        }
+        items.push(.Range { lo, hi })
+    }
+    p.i += 1
+    Node.Set(add_set(mut p, items, neg))
+}
+
+fn atom(mut p: Parser) -> Node {
+    if eat(mut p, "(?:") {
+        let n = alternatives(mut p)
+        p.i += 1
+        return n
+    }
+    if eat(mut p, "(?P<key>") {
+        let n = alternatives(mut p)
+        p.i += 1
+        p.key = true
+        return Node.Key([n])
+    }
+    if ahead(p, "(?=") || ahead(p, "(?!") {
+        let neg = ahead(p, "(?!")
+        p.i += 3
+        let n = alternatives(mut p)
+        p.i += 1
+        return Node.Ahead { of: [n], neg }
+    }
+    if eat(mut p, "(?<!") {
+        let n = alternatives(mut p)
+        p.i += 1
+        return Node.Behind { set: only_set(n), neg: true }
+    }
+    if eat(mut p, "(") {
+        let n = alternatives(mut p)
+        p.i += 1
+        return n
+    }
+    if eat(mut p, "[") { return class_node(mut p) }
+    if eat(mut p, ".") { return Node.Set(add_set(mut p, [Item.Range { lo: 10, hi: 10 }], true)) }
+    if eat(mut p, "$") { return Node.End }
+    if eat(mut p, "\\") {
+        if eat(mut p, "b") { return Node.Boundary }
+        if escape(mut p) is .Some(it) { return Node.Set(add_set(mut p, [it], false)) }
+        let c = literal(mut p)
+        return char_node(mut p, c)
+    }
+    let q = ah.text.at(p.src, p.i)
+    p.i += q.n
+    char_node(mut p, q.c)
+}
+
+fn char_node(mut p: Parser, c: u32) -> Node {
+    let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+    if c > 127 || (letter && p.fold) { return Node.Set(add_set(mut p, [Item.Range { lo: c, hi: c }], false)) }
+    Node.Byte(c.to_u8())
+}
+
+fn only_set(n: Node) -> u64 {
+    match n {
+        .Cat(xs) => only_set(xs[0]),
+        .Set(s) => s,
+        _ => 0,
+    }
+}
+
+// --- code ---
+
+struct Emit { code: Vec<Ins>, sets: Vec<Class>, slots: u64 }
+
+fn single(mut e: Emit, n: Node) -> Option<u64> {
+    match n {
+        .Set(s) => .Some(s),
+        .Byte(c) => {
+            e.sets.push(close_class([Item.Range { lo: c.to_u32(), hi: c.to_u32() }], false, false))
+            .Some(e.sets.len() - 1)
+        },
+        .Cat(xs) => if xs.len() == 1 { single(mut e, xs[0]) } else { .None },
+        _ => .None,
+    }
+}
+
+fn emit(mut e: Emit, n: Node) {
+    match n {
+        .Byte(c) => e.code.push(.Byte(c)),
+        .Set(s) => e.code.push(.Set(s)),
+        .Cat(xs) => { for x in xs { emit(mut e, x) } },
+        .Alt(xs) => {
+            let jumps: Vec<u64> = []
+            for i in 0..xs.len() {
+                if i + 1 == xs.len() {
+                    emit(mut e, xs[i])
+                    break
+                }
+                let split = e.code.len()
+                e.code.push(.Match)
+                emit(mut e, xs[i])
+                jumps.push(e.code.len())
+                e.code.push(.Match)
+                e.code[split] = Ins.Split { a: split + 1, b: e.code.len() }
+            }
+            for j in jumps { e.code[j] = Ins.Jump(e.code.len()) }
+        },
+        .Key(xs) => {
+            emit(mut e, xs[0])
+            e.code.push(.KeyEnd)
+        },
+        .Ahead { of, neg } => {
+            let at = e.code.len()
+            e.code.push(.Match)
+            emit(mut e, of[0])
+            e.code.push(.Match)
+            e.code[at] = Ins.Ahead { next: e.code.len(), neg }
+        },
+        .Behind { set, neg } => e.code.push(.Behind { set, neg }),
+        .Boundary => e.code.push(.Boundary),
+        .End => e.code.push(.End),
+        .Rep { of, min, max, mode } => {
+            if single(mut e, of[0]) is .Some(set) {
+                e.code.push(.Rep { set, min, max, mode })
+                return
+            }
+            if mode == .Atomic {
+                let at = e.code.len()
+                e.code.push(.Match)
+                repeat(mut e, of[0], min, max, false)
+                e.code.push(.Match)
+                e.code[at] = Ins.Atomic { next: e.code.len() }
+            } else { repeat(mut e, of[0], min, max, mode == .Lazy) }
+        },
+    }
+}
+
+fn split_at(mut e: Emit, at: u64, lazy: bool, out: u64) {
+    e.code[at] = if lazy { Ins.Split { a: out, b: at + 1 } } else { Ins.Split { a: at + 1, b: out } }
+}
+
+fn repeat(mut e: Emit, n: Node, min: u64, max: u64, lazy: bool) {
+    if max != MANY && max > 32 {
+        let slot = e.slots
+        e.slots += 1
+        e.code.push(.CountStart(slot))
+        let at = e.code.len()
+        e.code.push(.Match)
+        e.code.push(.CountBody(slot))
+        emit(mut e, n)
+        e.code.push(.Jump(at))
+        e.code[at] = Ins.Count { slot, min, max, lazy, out: e.code.len() }
+        return
+    }
+    for _ in 0..min { emit(mut e, n) }
+    if max == MANY {
+        let at = e.code.len()
+        e.code.push(.Match)
+        emit(mut e, n)
+        e.code.push(.Jump(at))
+        split_at(mut e, at, lazy, e.code.len())
+        return
+    }
+    let splits: Vec<u64> = []
+    for _ in min..max {
+        splits.push(e.code.len())
+        e.code.push(.Match)
+        emit(mut e, n)
+    }
+    for at in splits { split_at(mut e, at, lazy, e.code.len()) }
+}
+
+// --- what a match must look like ---
+
+/// Adds the bytes `n` can start with; true when it can also match nothing.
+fn starts(n: Node, sets: Vec<Class>, mut out: Vec<bool>) -> bool {
+    match n {
+        .Byte(c) => {
+            out[c.to_u64()] = true
+            false
+        },
+        .Set(s) => {
+            let x: u32 = 0
+            while x < 256 {
+                if (x < 128 && ascii_bit(sets[s], x)) || (x >= 128 && !sets[s].ascii_only) { out[x.to_u64()] = true }
+                x += 1
+            }
+            false
+        },
+        .Cat(xs) => {
+            for x in xs { if !starts(x, sets, mut out) { return false } }
+            true
+        },
+        .Alt(xs) => {
+            let empty = false
+            for x in xs { if starts(x, sets, mut out) { empty = true } }
+            empty
+        },
+        .Rep { of, min, .. } => starts(of[0], sets, mut out) || min == 0,
+        .Key(xs) => starts(xs[0], sets, mut out),
+        .Ahead { .. } | .Behind { .. } | .Boundary | .End => true,
+    }
+}
+
+/// The most bytes `n` can take.
+fn widest(n: Node, sets: Vec<Class>) -> Option<u64> {
+    match n {
+        .Byte(_) => .Some(1),
+        .Set(s) => .Some(if sets[s].ascii_only { 1 } else { 4 }),
+        .Cat(xs) => {
+            let sum: u64 = 0
+            for x in xs { sum += widest(x, sets) ?? return .None }
+            .Some(sum)
+        },
+        .Alt(xs) => {
+            let top: u64 = 0
+            for x in xs { top = std.num.max(top, widest(x, sets) ?? return .None) }
+            .Some(top)
+        },
+        .Rep { of, max, .. } => if max == MANY { .None } else { .Some((widest(of[0], sets) ?? return .None) * max) },
+        .Key(xs) => widest(xs[0], sets),
+        .Ahead { .. } | .Behind { .. } | .Boundary | .End => .Some(0),
+    }
+}
+
+/// The longest literal every match of the sequence holds.
+fn literal_need(n: Node, sets: Vec<Class>, mut need: Vec<u8>, mut reach: Option<u64>) {
+    match n {
+        .Cat(xs) => need_in(xs, sets, mut need, mut reach),
+        _ => {},
+    }
+}
+
+fn need_in(items: Vec<Node>, sets: Vec<Class>, mut need: Vec<u8>, mut reach: Option<u64>) {
+    if items.len() == 1 && items[0] is .Cat(_) {
+        literal_need(items[0], sets, mut need, mut reach)
+        return
+    }
+    let before: Option<u64> = .Some(0)
+    let run: Vec<u8> = []
+    let run_at: Option<u64> = .Some(0)
+    for x in items {
+        if x is .Byte(c) {
+            if run.len() == 0 { run_at = before }
+            run.push(c)
+            if run.len() > need.len() {
+                need = run.clone()
+                reach = run_at
+            }
+        } else { run = [] }
+        before = match before {
+            .Some(sum) => match widest(x, sets) { .Some(w) => .Some(sum + w), .None => .None },
+            .None => .None,
+        }
+    }
+}
+
+/// `pattern` with the subset of Python's syntax the rule set uses. `fold` is `re.IGNORECASE`.
+pub fn compile(pattern: str, fold: bool) -> Re {
+    let p = Parser { src: std.bytes.of_str(pattern), i: 0, fold, sets: [], key: false }
+    if eat(mut p, "(?i)") { p.fold = true }
+    let tree = alternatives(mut p)
+    let first: Vec<bool> = Vec.filled<bool>(256, false)
+    if starts(tree, p.sets, mut first) { first = Vec.filled<bool>(256, true) }
+    let need: Vec<u8> = []
+    let reach: Option<u64> = .None
+    literal_need(tree, p.sets, mut need, mut reach)
+    let has_key = p.key
+    let e = Emit { code: [], sets: p.sets.clone(), slots: 0 }
+    emit(mut e, tree)
+    e.code.push(.Match)
+    Re { code: e.code.clone(), sets: e.sets.clone(), slots: e.slots, has_key, first, need, reach }
+}
+
+// --- matching ---
+
+fn is_word_at(b: [u8], i: u64) -> bool {
+    let c = ah.text.at(b, i).c
+    c == '_' || ah.text.is_alnum(c)
+}
+
+fn boundary(b: [u8], i: u64) -> bool {
+    let left = i > 0 && is_word_at(b, ah.text.before(b, i))
+    let right = i < b.len() && is_word_at(b, i)
+    left != right
+}
+
+fn run(re: Re, b: [u8], from: u64, start: u64, mut w: Work) -> Option<u64> {
+    let base = w.stack.len()
+    let pc = from
+    let i = start
+    while true {
+        let ok = true
+        match re.code[pc] {
+            .Byte(c) => {
+                if i < b.len() && b[i] == c {
+                    i += 1
+                    pc += 1
+                } else { ok = false }
+            },
+            .Set(s) => {
+                let n = step(re.sets[s], b, i)
+                if n > 0 {
+                    i += n
+                    pc += 1
+                } else { ok = false }
+            },
+            .Rep { set, min, max, mode } => {
+                let n: u64 = 0
+                let floor = i
+                let want = if mode == .Lazy { min } else { max }
+                while n < want {
+                    let d = step(re.sets[set], b, i)
+                    if d == 0 { break }
+                    i += d
+                    n += 1
+                    if n == min { floor = i }
+                }
+                if n < min { ok = false } else {
+                    if mode == .Greedy && i > floor { w.stack.push(Back { pc: pc + 1, pos: i, trail: w.trail.len(), floor, set, kind: 1 }) }
+                    if mode == .Lazy && max > min { w.stack.push(Back { pc: pc + 1, pos: i, trail: w.trail.len(), floor: max - min, set, kind: 2 }) }
+                    pc += 1
+                }
+            },
+            .Split { a, b: other } => {
+                w.stack.push(Back { pc: other, pos: i, trail: w.trail.len(), floor: 0, set: 0, kind: 0 })
+                pc = a
+            },
+            .Jump(to) => { pc = to },
+            .KeyEnd => {
+                w.key_end = i
+                pc += 1
+            },
+            .Ahead { next, neg } => {
+                let hit = run(re, b, pc + 1, i, mut w).is_some()
+                if hit != neg { pc = next } else { ok = false }
+            },
+            .Atomic { next } => {
+                match run(re, b, pc + 1, i, mut w) {
+                    .Some(end) => {
+                        i = end
+                        pc = next
+                    },
+                    .None => { ok = false },
+                }
+            },
+            .Behind { set, neg } => {
+                let hit = i > 0 && step(re.sets[set], b, ah.text.before(b, i)) > 0
+                if hit != neg { pc += 1 } else { ok = false }
+            },
+            .Boundary => { if boundary(b, i) { pc += 1 } else { ok = false } },
+            .End => { if i == b.len() || (i + 1 == b.len() && b[i] == '\n') { pc += 1 } else { ok = false } },
+            .CountStart(slot) => {
+                w.trail.push((slot, w.slots[slot]))
+                w.slots[slot] = 0
+                pc += 1
+            },
+            .Count { slot, min, max, lazy, out } => {
+                let n = w.slots[slot]
+                if n < min { pc += 1 } else if n >= max { pc = out } else {
+                    w.stack.push(Back { pc: if lazy { pc + 1 } else { out }, pos: i, trail: w.trail.len(), floor: 0, set: 0, kind: 0 })
+                    pc = if lazy { out } else { pc + 1 }
+                }
+            },
+            .CountBody(slot) => {
+                w.trail.push((slot, w.slots[slot]))
+                w.slots[slot] += 1
+                pc += 1
+            },
+            .Match => {
+                w.stack.truncate(base)
+                return .Some(i)
+            },
+        }
+        if ok { continue }
+        // Take the newest alternative.
+        let found = false
+        while w.stack.len() > base {
+            let last = w.stack.len() - 1
+            let k = w.stack[last]
+            while w.trail.len() > k.trail {
+                let t = w.trail[w.trail.len() - 1]
+                w.slots[t.0] = t.1
+                w.trail.truncate(w.trail.len() - 1)
+            }
+            pc = k.pc
+            if k.kind == 0 {
+                w.stack.truncate(last)
+                i = k.pos
+                found = true
+                break
+            }
+            if k.kind == 1 {
+                let q = k.pos
+                // Only positions where the next literal fits are worth trying.
+                if re.code[pc] is .Byte(c) {
+                    while q > k.floor {
+                        q -= 1
+                        if b[q] == c && (b[q] & 0xC0) != 0x80 { break }
+                    }
+                    if b[q] != c {
+                        w.stack.truncate(last)
+                        continue
+                    }
+                } else { q = ah.text.before(b, q) }
+                if q > k.floor { w.stack[last].pos = q } else { w.stack.truncate(last) }
+                i = q
+                found = true
+                break
+            }
+            let n = step(re.sets[k.set], b, k.pos)
+            if n == 0 {
+                w.stack.truncate(last)
+                continue
+            }
+            i = k.pos + n
+            if k.floor > 1 {
+                w.stack[last].pos = i
+                w.stack[last].floor = k.floor - 1
+            } else { w.stack.truncate(last) }
+            found = true
+            break
+        }
+        if !found { return .None }
+    }
+    .None
+}
+
+fn find_bytes(b: [u8], needle: [u8], from: u64) -> Option<u64> {
+    let i = from
+    let c = needle[0]
+    while i + needle.len() <= b.len() {
+        if b[i] == c && std.bytes.eq(b[i..i + needle.len()], needle) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The first match at or after `from`.
+pub fn Re.search(re: Re, b: [u8], from: u64, mut w: Work) -> Option<Match> {
+    if w.slots.len() < re.slots { w.slots = Vec.filled<u64>(re.slots, 0) }
+    let i = from
+    let next_need: Option<u64> = .None
+    while i <= b.len() {
+        if re.need.len() > 0 {
+            if next_need is .Some(n) && n >= i {} else { next_need = find_bytes(b, re.need, i) }
+            let n = next_need ?? return .None
+            if re.reach is .Some(reach) && n > i + reach {
+                i = n - reach
+                while i < b.len() && (b[i] & 0xC0) == 0x80 { i += 1 }
+            }
+        }
+        while i < b.len() && !re.first[b[i].to_u64()] { i += 1 }
+        if i == b.len() && b.len() > 0 && !re.first[0] { return .None }
+        if i >= b.len() || (b[i] & 0xC0) != 0x80 {
+            w.stack.clear()
+            w.trail.clear()
+            w.key_end = 0
+            if run(re, b, 0, i, mut w) is .Some(end) { return .Some(Match { start: i, end, key_end: w.key_end }) }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn Re.found(re: Re, s: str, mut w: Work) -> bool { re.search(s, 0, mut w).is_some() }
+
+fn all(pattern: str, s: str) -> str {
+    let re = compile(pattern, false)
+    let w = Work.new()
+    let out: str = ""
+    let i: u64 = 0
+    while re.search(s, i, mut w) is .Some(m) {
+        out.push("<${s[m.start..m.end].clone()}>")
+        i = std.num.max(m.end, m.start + 1)
+    }
+    out
+}
+
+test "matches like python" {
+    assert all("a|ab", "ab") == "<a>"
+    assert all("a{2,3}", "aaaaaaa") == "<aaa><aaa>"
+    assert all("a{2,3}?", "aaaaa") == "<aa><aa>"
+    assert all("(?:ab){2,}", "abab ababab") == "<abab><ababab>"
+    assert all("x[^\\s]{1,5}@", "x@@@ xaa@b@c") == "<x@@@><xaa@b@>"
+    assert all("(?i)b\\bk", "bk") == ""
+    assert all("(?i)[a-z]+", "K\u{212a}\u{17f}x") == "<K\u{212a}\u{17f}x>"
+    assert all("(?<![A-Za-z0-9])sk-", "risk- sk-") == "<sk->"
+    assert all("\\bwhen", "when éwhen") == "<when>"
+    assert all("[^\\n]*+x", "aaax") == ""
+    assert all("a(?:(?!b)[\\s\\S]){0,40}?c", "axxc abc") == "<axxc>"
+    assert all("a(?:(?!b)[\\s\\S]){0,40}?c", "a12345678901234567890123456789012345678901c") == ""
+    assert all("(?:\\n(?!\\{)[^\\n]*+)*+z?", "\na\n{") == "<\na><><><>"
+    assert all("并入|到$", "并入 x到") == "<并入><到>"
+    assert all("\\s+\\d", "\u{a0}\u{663}") == "<\u{a0}\u{663}>"
+    assert all("[^x]", "é") == "<é>"
+    assert all("(\\\\x[0-9a-f]{2}){4,}", "\\x00\\x01\\x02\\x03\\x04") == "<\\x00\\x01\\x02\\x03\\x04>"
+    assert all(":\\s*\\{\\s*:", ":{ :") == "<:{ :>"
+}

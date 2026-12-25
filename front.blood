@@ -1,0 +1,225 @@
+/// SKILL.md as text: its frontmatter, its lines, its code spans, and what makes a description fire.
+namespace ah.front
+
+struct Head { from: u64, to: u64, end: u64 }
+
+/// `---`, content, `---`. The first later line that starts with `---` must be exactly that; a
+/// malformed one is not skipped in favour of a rule further down.
+fn head(body: str) -> Option<Head> {
+    let b: [u8] = body
+    let from: u64 = if body.starts_with("---\n") { 4 } else if body.starts_with("---\r\n") { 5 } else { return .None }
+    let q = from
+    while !body[q..].starts_with("---") {
+        while q < b.len() && b[q] != '\n' { q += 1 }
+        if q >= b.len() { return .None }
+        q += 1
+    }
+    if q == from { return .None }
+    let to = q - 1
+    if to > from && b[to - 1] == '\r' { to -= 1 }
+    let rest = body[q + 3..]
+    if rest.len() == 0 { return .Some(Head { from, to, end: q + 3 }) }
+    if rest.starts_with("\n") { return .Some(Head { from, to, end: q + 4 }) }
+    if rest.starts_with("\r\n") { return .Some(Head { from, to, end: q + 5 }) }
+    .None
+}
+
+pub struct Fields { keys: Vec<str>, vals: Vec<str> }
+
+pub fn Fields.get(f: Fields, key: str) -> Option<str> {
+    for i in 0..f.keys.len() { if f.keys[i] == key { return .Some(f.vals[i].clone()) } }
+    .None
+}
+
+/// The field, `""` when missing.
+pub fn Fields.text(f: Fields, key: str) -> str { f.get(key) ?? "" }
+
+fn indent(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == ' ' { i += 1 }
+    i
+}
+
+fn only_spaces(s: str) -> bool { indent(s) == s.len() }
+
+fn is_step(b: [u8], k: u64) -> bool { k < b.len() && b[k] >= '1' && b[k] <= '9' }
+fn is_sign(b: [u8], k: u64) -> bool { k < b.len() && (b[k] == '-' || b[k] == '+') }
+
+fn is_block_header(v: str) -> bool {
+    let b: [u8] = v
+    if b.len() == 0 || (b[0] != '>' && b[0] != '|') { return false }
+    let i: u64 = 1
+    if is_step(b, i) {
+        i += 1
+        if is_sign(b, i) { i += 1 }
+    } else if is_sign(b, i) {
+        i += 1
+        if is_step(b, i) { i += 1 }
+    }
+    if i == b.len() { return true }
+    let space = i
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+    i > space && i < b.len() && b[i] == '#'
+}
+
+struct BadScalar {}
+
+fn marginal(s: str) -> bool { s.starts_with(" ") || s.starts_with("\t") }
+
+/// A literal or folded YAML scalar starting at `lines[start]`; `end` is moved past it.
+fn block_scalar(lines: Vec<str>, start: u64, header: str, mut end: u64) -> str fails { BadScalar } {
+    let mods = header[1..].clone()
+    mods = mods[0..mods.find("#") ?? mods.len()].clone()
+    let explicit: u64 = 0
+    let b: [u8] = mods
+    for c in b { if explicit == 0 && ah.text.is_ascii_digit(c) { explicit = (c - '0').to_u64() } }
+    end = start
+    while end < lines.len() && (only_spaces(lines[end]) || indent(lines[end]) > 0) { end += 1 }
+    let first = start
+    while first < end && only_spaces(lines[first]) { first += 1 }
+    let margin = explicit
+    if explicit == 0 {
+        if first < end {
+            margin = indent(lines[first])
+            for i in start..first { if lines[i].len() > margin { fail BadScalar {} } }
+        } else {
+            margin = 1
+            for i in start..end { margin = std.num.max(margin, ah.text.length(lines[i])) }
+        }
+    }
+    for i in start..end {
+        let n = indent(lines[i])
+        // A less indented comment ends the scalar.
+        if n < margin && n < lines[i].len() && lines[i].byte(n) == '#' {
+            end = i
+            break
+        }
+    }
+    let content: Vec<str> = []
+    for i in start..end {
+        if !only_spaces(lines[i]) && indent(lines[i]) < margin { fail BadScalar {} }
+        content.push(if lines[i].len() >= margin { lines[i][margin..].clone() } else { "" })
+    }
+    let out: str = ""
+    let i: u64 = 0
+    while i < content.len() {
+        if content[i].len() == 0 {
+            out.push("\n")
+            i += 1
+            continue
+        }
+        out.push(content[i])
+        let next = i + 1
+        while next < content.len() && content[next].len() == 0 { next += 1 }
+        let breaks = next - i
+        if header.starts_with(">") && next < content.len() && !marginal(content[i]) && !marginal(content[next]) {
+            if breaks == 1 { out.push(" ") }
+            breaks -= 1
+        }
+        for _ in 0..breaks { out.push("\n") }
+        i = next
+    }
+    if mods.contains("+") && !mods.contains("-") { return out }
+    let cut = ah.text.rstrip(out, '\n')
+    if !mods.contains("-") && cut.len() > 0 { cut.push("\n") }
+    cut
+}
+
+/// The flat string fields: plain, quoted, literal and folded. `None` when there is no valid block.
+pub fn fields(body: str) -> Option<Fields> {
+    let h = head(body) ?? return .None
+    let f = Fields { keys: [], vals: [] }
+    let lines = ah.text.splitlines("${body[h.from..h.to].clone()}\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let at = i
+        i += 1
+        let s = ah.text.strip(lines[at])
+        if s.len() == 0 || s.starts_with("#") || marginal(lines[at]) { continue }
+        let colon = lines[at].find(":") ?? continue
+        let key = ah.text.strip(lines[at][0..colon].clone())
+        let v = ah.text.strip(lines[at][colon + 1..].clone())
+        if is_block_header(v) {
+            let end: u64 = 0
+            v = try { block_scalar(lines, i, v, mut end)? } catch { _ => return .None }
+            i = end
+        } else if v.len() >= 2 && v.byte(0) == v.byte(v.len() - 1) && (v.byte(0) == '"' || v.byte(0) == '\'') { v = v[1..v.len() - 1].clone() }
+        let known = false
+        for k in 0..f.keys.len() {
+            if f.keys[k] == key {
+                f.vals[k] = v.clone()
+                known = true
+            }
+        }
+        if !known {
+            f.keys.push(key)
+            f.vals.push(v)
+        }
+    }
+    .Some(f)
+}
+
+/// `fields(body)`, or no fields at all.
+pub fn fields_or_none(body: str) -> Fields { fields(body) ?? Fields { keys: [], vals: [] } }
+
+/// Non-blank lines after the frontmatter.
+pub fn body_lines(body: str) -> u64 {
+    let from: u64 = match head(body) { .Some(h) => h.end, .None => 0 }
+    let b: [u8] = body
+    let n: u64 = 0
+    for r in ah.text.line_ranges(b[from..]) {
+        let s = ah.text.strip_range(b[from..], r.0, r.1)
+        if s.0 < s.1 { n += 1 }
+    }
+    n
+}
+
+/// Whether a description says when to use the skill, or quotes what a user would type.
+pub fn has_cue(s: str) -> bool {
+    let w = ah.re.Work.new()
+    ah.re.compile(r"(?i)\bwhen", false).found(s, mut w) || ah.re.compile(r#""[^"]+"|'[^']+'|`[^`]+`"#, false).found(s, mut w)
+}
+
+/// Balanced backtick spans, without the ticks.
+pub fn code_spans(s: str) -> Vec<(u64, u64)> {
+    let b: [u8] = s
+    let ticks: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '`' {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < b.len() && b[i] == '`' { i += 1 }
+        ticks.push((from, i))
+    }
+    let out: Vec<(u64, u64)> = []
+    let k: u64 = 0
+    while k < ticks.len() {
+        let open = ticks[k]
+        let slashes: u64 = 0
+        while slashes < open.0 && b[open.0 - 1 - slashes] == '\\' { slashes += 1 }
+        let close = k + 1
+        while close < ticks.len() && ticks[close].1 - ticks[close].0 != open.1 - open.0 { close += 1 }
+        if slashes % 2 == 1 || close == ticks.len() {
+            k += 1
+            continue
+        }
+        out.push((open.1, ticks[close].0))
+        k = close + 1
+    }
+    out
+}
+
+test "frontmatter" {
+    let f = fields("---\r\nname: 'a b'\n# c\ndescription: >-\n  one\n  two\n\n  three\ncategory:\n---\nBody\n") ?? fail std.NotFound {}
+    assert f.text("name") == "a b" && f.text("description") == "one two\nthree"
+    assert f.get("category").is_some() && f.get("nested").is_none()
+    assert fields("---\n---\nx").is_none() && fields("---\nname: x\n----\n---\n").is_none() && fields("name: x").is_none()
+    assert fields("---\nname: x\n---").is_some()
+    let lit = fields("---\nd: |+\n    a\n      b\n\ne: |2\n    k\n---\n") ?? fail std.NotFound {}
+    assert lit.text("d") == "a\n  b\n\n" && lit.text("e") == "  k\n"
+    assert body_lines("---\nname: x\n---\n\n a\n\n b") == 2
+    assert code_spans("a `b` ``c`d`` \\`x` `y`").len() == 3
+}

@@ -1,0 +1,236 @@
+/// The skill trees: read, find, patch, archive, restore, sweep; the counters per layer and session; and
+/// the decision which skills have earned their place.
+namespace ah.store
+
+pub fn skill_path(cx: ah.config.Ctx, layer: str, name: str) -> str fails { ah.os.Exc } { ah.os.join(ah.layer.symbol_dir(cx, layer, name)?, "SKILL.md") }
+
+pub fn read_body(cx: ah.config.Ctx, layer: str, name: str) -> Option<str> needs { ah.os.World } fails { ah.os.Exc } {
+    let p = skill_path(cx, layer, name)?
+    if ah.os.exists(p) { .Some(ah.os.read_text(p)?) } else { .None }
+}
+
+pub fn exists(cx: ah.config.Ctx, layer: str, name: str) -> bool needs { ah.os.World } fails { ah.os.Exc } { ah.os.exists(skill_path(cx, layer, name)?) }
+
+/// The layer that holds `name`; the same name in both is an error.
+pub fn find(cx: ah.config.Ctx, name: str) -> Option<str> needs { ah.os.World } fails { ah.os.Exc } {
+    let hits: Vec<str> = []
+    for l in cx.layers() { if exists(cx, l, name)? { hits.push(l.clone()) } }
+    if hits.len() > 1 { fail ah.os.value("ambiguous skill ${ah.text.repr(name)} present in layers ['global', 'project']") }
+    if hits.len() == 1 { .Some(hits[0].clone()) } else { .None }
+}
+
+pub fn apply_delta(body: str, old: str, new: str) -> str fails { ah.os.Exc } {
+    let n = ah.text.count(body, old)
+    if n == 0 { fail ah.os.value("delta old_string not found in live body") }
+    if n > 1 { fail ah.os.value("delta old_string is ambiguous (multiple matches)") }
+    let at = body.find(old) ?? 0
+    "${body[0..at].clone()}$new${body[at + old.len()..].clone()}"
+}
+
+// --- moving ---
+
+fn stamp() -> str needs { ah.os.World } {
+    let t = std.time.local(std.sys.Clock.wall()) ?? std.time.at_offset(std.sys.Clock.wall(), 0)
+    std.time.format_civil(t, "%Y%m%dT%H%M%S")
+}
+
+fn free_name(dest: str) -> str needs { ah.os.World } {
+    if !ah.os.exists(dest) { return dest.clone() }
+    let base = "$dest.${stamp()}"
+    let out = base.clone()
+    let n: u64 = 2
+    while ah.os.exists(out) {
+        out = "$base.$n"
+        n += 1
+    }
+    out
+}
+
+fn copy_tree(from: str, to: str) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let s = ah.os.lstat(from) ?? fail ah.os.os_error(std.os.ENOENT, ": ${ah.text.repr(from)}")
+    if s.kind == .Symlink {
+        try { std.sys.Fs.symlink(std.sys.Fs.read_link(from)?, to)? } catch { e => fail ah.os.of_io(e, to) }
+        return
+    }
+    if s.kind == .Dir {
+        ah.os.mkdirs(to)?
+        for n in ah.os.list(from)? { copy_tree(ah.os.join(from, n), ah.os.join(to, n))? }
+    } else { ah.os.write_atomic(to, ah.os.read_bytes(from)?.view_of())? }
+    ah.os.chmod(to, s.mode & 0xFFF)?
+}
+
+/// A rename, or a copy when the archive lives on another file system.
+fn relocate(from: str, to: str) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    try { ah.os.rename(from, to)? } catch { e => {
+        if e.errno != std.os.EXDEV { fail e }
+        copy_tree(from, to)?
+        try { std.sys.Fs.remove_tree(from)? } catch { x => fail ah.os.of_io(x, from) }
+    } }
+}
+
+pub fn archive(cx: ah.config.Ctx, layer: str, name: str) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let lk = ah.os.lock(ah.layer.symbol_lock(cx, layer, name)?)?
+    defer ah.os.unlock(move lk)
+    let dir = ah.layer.symbol_dir(cx, layer, name)?
+    if !ah.os.exists(dir) { return }
+    let to = ah.layer.archive_dir(cx, layer)?
+    ah.os.mkdirs(to)?
+    relocate(dir, free_name(ah.os.join(to, name)))?
+}
+
+// --- orphans ---
+
+/// A skill directory this program wrote, or the debris of a create that died in its first write.
+fn ours(d: str) -> bool needs { ah.os.World } {
+    if ah.os.is_symlink(d) || !ah.os.is_dir(d) { return false }
+    let meta: Option<ah.json.J> = try { .Some(ah.os.read_json("$d/.sidecar.json")?) } catch { _ => .None }
+    if meta is .Some(m) { return (m.str_of("created_by") ?? "") == "agent" }
+    let names = try { ah.os.list(d)? } catch { _ => return false }
+    for n in names { if n == ".tmp" || !n.ends_with(".tmp") || !ah.os.is_file(ah.os.join(d, n)) { return false } }
+    true
+}
+
+fn sweep_under(d: str, cutoff: i64, mut removed: u64) needs { ah.os.World } fails { ah.os.Exc } {
+    for n in ah.os.list_or_empty(d) {
+        let p = ah.os.join(d, n)
+        if n.ends_with(".tmp") {
+            let when: Option<i64> = try { .Some(ah.os.stat(p)?.modified.ns) } catch { e => if e.errno == std.os.ENOENT { .None } else { fail e } }
+            if when is .Some(t) && t <= cutoff {
+                if !ah.os.is_symlink(p) && ah.os.is_dir(p) { fail ah.os.os_error(std.os.EPERM, ": ${ah.text.repr(p)}") }
+                try {
+                    ah.os.unlink(p)?
+                    removed += 1
+                } catch { e => if e.errno != std.os.ENOENT { fail e } }
+                continue
+            }
+        }
+        if !ah.os.is_symlink(p) && ah.os.is_dir(p) { sweep_under(p, cutoff, mut removed)? }
+    }
+}
+
+/// Removes `.tmp` files older than a minute that crashed writes left in our own skills.
+pub fn sweep(cx: ah.config.Ctx) -> u64 needs { ah.os.World } fails { ah.os.Exc } {
+    let removed: u64 = 0
+    let cutoff = std.sys.Clock.wall().ns - 60_000_000_000
+    for l in cx.layers() {
+        let skills = ah.layer.skills_dir(cx, l)
+        if !ah.os.exists(skills) { continue }
+        let dirs: Vec<str> = []
+        for n in ah.os.list_or_empty(skills) { dirs.push(ah.os.join(skills, n)) }
+        let old = ah.layer.archive_dir(cx, l)?
+        // A linked archive leads outside the layer.
+        if ah.os.is_dir(old) && !ah.os.is_symlink(old) { for n in ah.os.list_or_empty(old) { dirs.push(ah.os.join(old, n)) } }
+        for d in dirs { if ours(d) { sweep_under(d, cutoff, mut removed)? } }
+    }
+    removed
+}
+
+// --- counters ---
+
+fn read_int(p: str) -> i64 needs { ah.os.World } fails { ah.os.Exc } {
+    let s = try { ah.os.read_text(p)? } catch { e => if e.errno == std.os.ENOENT || e.is_value() { return 0 } else { fail e } }
+    ah.text.parse_int(s) ?? 0
+}
+
+fn bump(p: str) -> i64 needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let lk = ah.os.lock("$p.lock")?
+    defer ah.os.unlock(move lk)
+    let v = read_int(p)? + 1
+    ah.os.write_text(p, "$v")?
+    v
+}
+
+fn requests(cx: ah.config.Ctx, layer: str) -> str needs { ah.os.World } fails { ah.os.Exc } { ah.os.join(ah.layer.state_dir(cx, layer)?, "requests") }
+pub fn request_count(cx: ah.config.Ctx, layer: str) -> i64 needs { ah.os.World } fails { ah.os.Exc } { read_int(requests(cx, layer)?)? }
+pub fn bump_request(cx: ah.config.Ctx, layer: str) -> i64 needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } { bump(requests(cx, layer)?)? }
+
+fn session_file(cx: ah.config.Ctx, kind: str, id: str) -> str needs { ah.os.World } fails { ah.os.Exc } {
+    if !ah.layer.safe_id(id) { fail ah.os.value("unsafe session id: ${ah.text.repr(id)}") }
+    ah.os.join(ah.layer.state_dir(cx, ah.config.PROJECT)?, "$kind-$id")
+}
+
+pub fn session_count(cx: ah.config.Ctx, id: str) -> i64 needs { ah.os.World } fails { ah.os.Exc } { read_int(session_file(cx, "session", id)?)? }
+pub fn bump_session(cx: ah.config.Ctx, id: str) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } { let _ = bump(session_file(cx, "session", id)?)? }
+
+pub fn reset_session(cx: ah.config.Ctx, id: str) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let p = session_file(cx, "session", id)?
+    let lk = ah.os.lock("$p.lock")?
+    defer ah.os.unlock(move lk)
+    ah.os.write_text(p, "0")?
+}
+
+pub fn clear_session(cx: ah.config.Ctx, id: str) needs { ah.os.World } fails { ah.os.Exc } {
+    let p = session_file(cx, "session", id)?
+    let lk = ah.os.lock("$p.lock")?
+    defer ah.os.unlock(move lk)
+    try { ah.os.unlink(p)? } catch { e => if e.errno != std.os.ENOENT { fail e } }
+}
+
+/// How far into the transcript the last reflection read.
+pub fn session_offset(cx: ah.config.Ctx, id: str) -> i64 needs { ah.os.World } fails { ah.os.Exc } { read_int(session_file(cx, "offset", id)?)? }
+pub fn write_offset(cx: ah.config.Ctx, id: str, at: u64) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } { ah.os.write_text(session_file(cx, "offset", id)?, "$at")? }
+
+// --- lifecycle ---
+
+pub struct Member { pub name: str, pub uses: i64, pub views: i64, pub anchor: i64 }
+
+struct Rated { rate: f64, digest: str, name: str }
+
+/// The skills to archive, sorted: matured without any use or view, and the least used above the cap.
+pub fn evaluate(members: Vec<Member>, requests: i64, maturity: i64, capacity: i64, suspended: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let pool: Vec<Rated> = []
+    for m in members {
+        let age = std.num.max(0, requests - m.anchor)
+        if age < maturity { continue }
+        if m.uses == 0 {
+            if !suspended && m.views == 0 { out.push(m.name.clone()) }
+            continue
+        }
+        pool.push(Rated { rate: if age == 0 { 0.0 } else { m.uses.to_f64() / age.to_f64() }, digest: ah.text.sha256(m.name), name: m.name.clone() })
+    }
+    let cap = capacity.to_u64()
+    if pool.len() > cap {
+        pool.sort_by { a, b => if a.rate < b.rate { std.Ordering.Less } else if a.rate > b.rate { std.Ordering.Greater } else { a.digest.cmp(b.digest) } }
+        for i in 0..pool.len() - cap { out.push(pool[i].name.clone()) }
+    }
+    out.sort_unstable()
+    out
+}
+
+// --- git ---
+
+/// Keeps prefixed skills out of `git status` with one line in the clone's own `info/exclude`. Any git
+/// trouble means nothing is written.
+pub fn exclude_from_git(dir: str, prefix: str) needs { ah.os.World } {
+    if prefix.len() == 0 { return }
+    let lines = ah.text.splitlines(ah.os.ask("git", ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], dir) ?? "")
+    if lines.len() < 2 { return }
+    let rel = ah.os.relative(ah.os.resolve(dir), ah.os.resolve(lines[0])) ?? return
+    let line = "/$rel/$prefix*"
+    let file = ah.os.join(lines[1], "info/exclude")
+    try {
+        let text = if ah.os.exists(file) { ah.os.read_text(file)? } else { "" }
+        if ah.text.contains(ah.text.splitlines(text), line) { return }
+        ah.os.mkdirs(ah.os.parent(file))?
+        ah.os.append_line(file, line)?
+    } catch { _ => {} }
+}
+
+test "lifecycle" {
+    let m: Vec<Member> = [
+        Member { name: "young", uses: 0, views: 0, anchor: 95 },
+        Member { name: "dead", uses: 0, views: 0, anchor: 0 },
+        Member { name: "seen", uses: 0, views: 2, anchor: 0 },
+        Member { name: "low", uses: 1, views: 0, anchor: 0 },
+        Member { name: "high", uses: 9, views: 0, anchor: 0 },
+    ]
+    assert evaluate(m, 100, 10, 1, false) == ["dead", "low"]
+    assert evaluate(m, 100, 10, 5, true) == []
+}
+
+test "a delta must match once" {
+    assert apply_delta("a b c", "b", "X")? == "a X c"
+    let why = try { apply_delta("b b", "b", "x")? } catch { e => e.show() }
+    assert why == "ValueError: delta old_string is ambiguous (multiple matches)"
+}

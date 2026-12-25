@@ -1,0 +1,126 @@
+/// Read-only figures over the accounts the pipeline keeps: use, archive causes, verdicts.
+namespace ah.metrics
+
+fn ratio(top: ah.json.J, n: i64) -> ah.json.J fails { ah.os.Exc } {
+    if n == 0 { return ah.json.J.Int(0) }
+    let t = top.number() ?? fail ah.os.error("TypeError", "unsupported operand type(s) for /: '${top.type_name()}' and 'int'")
+    ah.json.J.Float(t / n.to_f64())
+}
+
+fn plus(mut o: ah.json.J, key: str, x: ah.json.J) fails { ah.os.Exc } { o.set(key, ah.sidecar.sum(o.or_zero(key), x)?) }
+
+struct Card { name: str, data: ah.json.J }
+
+fn live(cx: ah.config.Ctx, l: str) -> Vec<Card> needs { ah.os.World } fails { ah.os.Exc } {
+    let out: Vec<Card> = []
+    for n in ah.os.skills_in(ah.layer.skills_dir(cx, l)) { if ah.sidecar.ours(cx, l, n)? { out.push(Card { name: n.clone(), data: ah.sidecar.read(cx, l, n)? }) } }
+    out
+}
+
+/// Merged into another skill, retired on purpose, or archived for want of use.
+fn deaths(cx: ah.config.Ctx, l: str, names: Vec<str>) -> ah.json.J needs { ah.os.World } fails { ah.os.Exc } {
+    let o = ah.json.obj()
+    for k in ["absorbed", "pruned", "lifecycle"] { o.set(k, ah.json.J.Int(0)) }
+    for n in names {
+        let cause: str = "lifecycle"
+        for e in ah.sidecar.history(cx, l, n, true)? { if (e.str_of("action") ?? "") == "delete" { cause = if e.truthy_at("absorbed_into") { "absorbed" } else { "pruned" } } }
+        plus(mut o, cause, ah.json.J.Int(1))?
+    }
+    o
+}
+
+struct Funnel { counts: ah.json.J, families: ah.json.J }
+
+fn funnel(cx: ah.config.Ctx, l: str) -> Funnel needs { ah.os.World } fails { ah.os.Exc } {
+    let dir = ah.os.join(ah.layer.state_dir(cx, l)?, "runs")
+    let proposed: i64 = 0
+    let landed: i64 = 0
+    let suggested: i64 = 0
+    let families = ah.json.obj()
+    for f in ah.os.with_suffix(dir, ".json") {
+        let run = try { ah.os.read_json(ah.os.join(dir, f))? } catch { _ => continue }
+        if run.member("verdicts") is .Arr(rows) {
+            for v in rows {
+                if !v.is_obj() { continue }
+                proposed += 1
+                if v.truthy_at("ok") { if (v.str_of("action") ?? "") == "suggest" { suggested += 1 } else { landed += 1 } }
+                if v.member("findings") is .Arr(xs) { for x in xs { if x is .Str(s) { plus(mut families, s, ah.json.J.Int(1))? } } }
+            }
+        }
+    }
+    let o = ah.json.obj()
+    o.set("proposed", ah.json.J.Int(proposed))
+    o.set("landed", ah.json.J.Int(landed))
+    o.set("suggested", ah.json.J.Int(suggested))
+    o.set("rejected", ah.json.J.Int(proposed - landed - suggested))
+    Funnel { counts: o, families }
+}
+
+fn by_category(cx: ah.config.Ctx, l: str, cards: Vec<Card>, requests: i64) -> ah.json.J needs { ah.os.World } fails { ah.os.Exc } {
+    let groups = ah.json.obj()
+    let names: Vec<str> = []
+    for c in cards {
+        let cat = ah.front.fields_or_none(ah.store.read_body(cx, l, c.name)? ?? "").text("category")
+        if cat.len() == 0 { cat = "general" }
+        if !ah.text.contains(names, cat) { names.push(cat.clone()) }
+        let g = if groups.has_key(cat) { groups.member(cat) } else { ah.json.obj() }
+        plus(mut g, "live_symbols", ah.json.J.Int(1))?
+        plus(mut g, "use_total", c.data.or_zero("use"))?
+        plus(mut g, "view_total", c.data.or_zero("view"))?
+        groups.set(cat, g)
+    }
+    names.sort_unstable()
+    let out = ah.json.obj()
+    for n in names {
+        let g = groups.member(n)
+        g.set("recall_rate", ratio(g.member("use_total"), requests)?)
+        g.set("view_rate", ratio(g.member("view_total"), requests)?)
+        out.set(n, g)
+    }
+    out
+}
+
+fn number(j: ah.json.J, key: str) -> f64 fails { ah.os.Exc } { j.or_zero(key).number() ?? fail ah.os.error("TypeError", "'>' not supported between instances of '${j.or_zero(key).type_name()}' and 'int'") }
+
+fn layer(cx: ah.config.Ctx, l: str) -> ah.json.J needs { ah.os.World } fails { ah.os.Exc } {
+    let cards = live(cx, l)?
+    let totals = ah.json.obj()
+    let used: i64 = 0
+    let patched: i64 = 0
+    let reused: i64 = 0
+    for c in cards {
+        plus(mut totals, "use", c.data.or_zero("use"))?
+        plus(mut totals, "view", c.data.or_zero("view"))?
+        if c.data.truthy_at("use") { used += 1 }
+        if number(c.data, "patch")? > 0.0 {
+            patched += 1
+            if number(c.data, "reused_gen")? >= number(c.data, "patch")? { reused += 1 }
+        }
+    }
+    let requests = ah.store.request_count(cx, l)?
+    let archived: Vec<str> = []
+    for n in ah.os.skills_in(ah.layer.archive_dir(cx, l)?) { if ah.layer.name_ok(n) { archived.push(n.clone()) } }
+    let f = funnel(cx, l)?
+    let o = ah.json.obj()
+    o.set("live_symbols", ah.json.count(cards.len()))
+    o.set("use_total", totals.or_zero("use"))
+    o.set("view_total", totals.or_zero("view"))
+    o.set("requests", ah.json.J.Int(requests))
+    o.set("recall_rate", ratio(totals.or_zero("use"), requests)?)
+    o.set("view_rate", ratio(totals.or_zero("view"), requests)?)
+    o.set("used_symbol_share", ratio(ah.json.J.Int(used), cards.len().to_i64())?)
+    o.set("archived_total", ah.json.count(archived.len()))
+    o.set("deaths", deaths(cx, l, archived)?)
+    o.set("funnel", f.counts.clone())
+    o.set("reject_families", f.families.clone())
+    o.set("reuse_after_patch", ratio(ah.json.J.Int(reused), patched)?)
+    o.set("by_category", by_category(cx, l, cards, requests)?)
+    o
+}
+
+/// One object per layer.
+pub fn collect(cx: ah.config.Ctx) -> ah.json.J needs { ah.os.World } fails { ah.os.Exc } {
+    let o = ah.json.obj()
+    for l in cx.layers() { o.set(l, layer(cx, l)?) }
+    o
+}

@@ -1,0 +1,154 @@
+/// Turns a layer name into its place on disk. Unsafe symbol names stop here, before any path is built.
+namespace ah.layer
+
+pub const LAYERS_REPR: str = "('global', 'project')"
+const SUBDIRS: [str; 4] = ["scripts", "templates", "assets", "references"]
+pub const SUBDIRS_REPR: str = "('scripts', 'templates', 'assets', 'references')"
+pub const EVIDENCE: str = "references/evidence-"
+const MAX_NAME: u64 = 100
+
+/// `[A-Za-z0-9][A-Za-z0-9._-]*`
+pub fn safe_segment(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || !std.text.is_ascii_alnum(b[0]) { return false }
+    for x in b { if !(std.text.is_ascii_alnum(x) || x == '.' || x == '_' || x == '-') { return false } }
+    true
+}
+
+/// `[A-Za-z0-9_-]+`: run and session ids.
+pub fn safe_id(s: str) -> bool {
+    let b: [u8] = s
+    for x in b { if !(std.text.is_ascii_alnum(x) || x == '_' || x == '-') { return false } }
+    b.len() > 0
+}
+
+pub fn name_ok(s: str) -> bool { safe_segment(s) && !s.contains("..") }
+
+pub fn check_name(s: str) fails { ah.os.Exc } {
+    if !name_ok(s) { fail ah.os.value("unsafe symbol name: ${ah.text.repr(s)}") }
+}
+
+/// The member as a safe symbol name.
+pub fn name_at(j: ah.json.J, key: str) -> str fails { ah.os.Exc } {
+    let s = j.str_of(key) ?? fail ah.os.value("unsafe symbol name: ${j.repr_at(key)}")
+    check_name(s)?
+    s
+}
+
+fn reserved(name: str) -> bool {
+    let end = name.find(".") ?? name.len()
+    let s = std.text.lower(name[0..end].clone())
+    if s == "con" || s == "prn" || s == "aux" || s == "nul" { return true }
+    s.len() == 4 && (s.starts_with("com") || s.starts_with("lpt")) && s.byte(3) >= '1' && s.byte(3) <= '9'
+}
+
+/// A name about to be created: safe, and usable on every file system.
+pub fn check_new_name(s: str) fails { ah.os.Exc } {
+    check_name(s)?
+    if s.len() > MAX_NAME || s.ends_with(".") || reserved(s) {
+        fail ah.os.value("unusable new name: ${ah.text.repr(s)} (over $MAX_NAME chars, a trailing dot, or reserved on Windows)")
+    }
+}
+
+pub fn check_subfile(rel: str, fresh: bool) fails { ah.os.Exc } {
+    if rel.len() == 0 || rel.contains("..") || rel.contains("\\") { fail ah.os.value("unsafe subfile path: ${ah.text.repr(rel)}") }
+    let segs: Vec<str> = []
+    for x in rel.split("/") { segs.push(x.clone()) }
+    if segs.len() < 2 || !ah.text.contains(SUBDIRS, segs[0]) {
+        fail ah.os.value("subfile path must sit under one of $SUBDIRS_REPR: ${ah.text.repr(rel)}")
+    }
+    for x in segs { if fresh { check_new_name(x)? } else { check_name(x)? } }
+}
+
+// --- roots ---
+
+fn setting(name: str) -> str needs { ah.os.World } { ah.text.strip(std.sys.Env.var(name) ?? "") }
+
+fn git_lines(args: [str], dir: str) -> Vec<str> needs { ah.os.World } {
+    match ah.os.ask("git", args, dir) { .Some(s) => ah.text.splitlines(s), .None => [] }
+}
+
+/// A linked worktree maps to the main checkout, a directory inside a repository's `.claude` to the
+/// one that owns it; everything else stays as it is.
+fn main_worktree(dir: str) -> str needs { ah.os.World } {
+    let lines = git_lines(["rev-parse", "--git-dir", "--git-common-dir"], dir)
+    if lines.len() < 2 { return dir.clone() }
+    let git = ah.os.resolve(ah.os.join(dir, lines[0]))
+    let common = ah.os.resolve(ah.os.join(dir, lines[1]))
+    if git != common { return ah.os.parent(common) }
+    let ps = ah.os.parts(dir)
+    let at = ps.len()
+    for i in 0..ps.len() { if ps[i] == ".claude" { at = i; break } }
+    if at == ps.len() { return dir.clone() }
+    let config = "/${ah.text.joined(ps.view_of()[1..at + 1], "/")}"
+    let owner = ah.os.parent(config)
+    if owner == ah.os.resolve(ah.os.home()) { return dir.clone() }
+    let top = ah.text.strip(ah.os.ask("git", ["rev-parse", "--show-toplevel"], dir) ?? "")
+    if top.len() == 0 { return dir.clone() }
+    let real = ah.os.resolve(top)
+    if real != config && ah.os.within(real, config) { return dir.clone() }
+    owner
+}
+
+pub fn default_root(layer: str) -> str needs { ah.os.World } fails { ah.os.Exc } {
+    if layer == ah.config.GLOBAL {
+        let over = setting("AUTOHARNESS_GLOBAL_ROOT")
+        if over.len() > 0 { return ah.os.expanduser(over)? }
+        let dir = setting("CLAUDE_CONFIG_DIR")
+        return if dir.len() > 0 { ah.os.expanduser(dir)? } else { ah.os.join(ah.os.home(), ".claude") }
+    }
+    let pinned = std.sys.Env.var(ah.config.PROJECT_ROOT_ENV) ?? ""
+    if pinned.len() > 0 { return ah.os.norm(pinned) }
+    let sub = std.sys.Env.var("AUTOHARNESS_PROJECT_DIR") ?? ""
+    let here = std.sys.Env.var("CLAUDE_PROJECT_DIR") ?? ""
+    let dir = ah.os.resolve(if here.len() > 0 { here } else { ah.os.cwd() })
+    ah.os.join(main_worktree(dir), if sub.len() > 0 { sub } else { ".claude" })
+}
+
+// --- places ---
+
+pub fn state_key(root: str) -> str needs { ah.os.World } { ah.text.sha256(ah.os.resolve(root)) }
+
+pub fn skills_dir(cx: ah.config.Ctx, layer: str) -> str { ah.os.join(cx.root(layer), "skills") }
+
+pub fn state_dir(cx: ah.config.Ctx, layer: str) -> str needs { ah.os.World } fails { ah.os.Exc } { state_under(cx.root(layer), layer)? }
+
+/// The state directory of `layer` rooted at `root`.
+pub fn state_under(root: str, layer: str) -> str needs { ah.os.World } fails { ah.os.Exc } {
+    let home = setting("AUTOHARNESS_STATE_HOME")
+    if home.len() == 0 { return ah.os.join(root, "autoharness") }
+    ah.os.join(ah.os.expanduser(home)?, "$layer/${state_key(root)}")
+}
+
+pub fn archive_dir(cx: ah.config.Ctx, layer: str) -> str needs { ah.os.World } fails { ah.os.Exc } {
+    if setting("AUTOHARNESS_STATE_HOME").len() == 0 { ah.os.join(skills_dir(cx, layer), ".archive") } else { ah.os.join(state_dir(cx, layer)?, "archive") }
+}
+
+pub fn symbol_dir(cx: ah.config.Ctx, layer: str, name: str) -> str fails { ah.os.Exc } {
+    check_name(name)?
+    ah.os.join(skills_dir(cx, layer), name)
+}
+
+/// A symbol's stable lock, outside the directory that archiving moves.
+pub fn symbol_lock(cx: ah.config.Ctx, layer: str, name: str) -> str needs { ah.os.World } fails { ah.os.Exc } {
+    check_name(name)?
+    ah.os.join(state_dir(cx, layer)?, "symbol-locks/${ah.text.sha256(std.text.lower(name))}.lock")
+}
+
+test "names and subfiles" {
+    assert name_ok("a.b-c_1") && !name_ok("-a") && !name_ok("a..b") && !name_ok("a/b") && !name_ok("a\n") && !name_ok("")
+    let bad: Vec<str> = ["con", "COM1.x", "a.", "lpt9"]
+    for n in bad {
+        let ok = try {
+            check_new_name(n)?
+            true
+        } catch { _ => false }
+        assert !ok
+    }
+    let why = try {
+        check_subfile("bin/x.sh", true)?
+        ""
+    } catch { e => e.msg.clone() }
+    assert why == "subfile path must sit under one of ('scripts', 'templates', 'assets', 'references'): 'bin/x.sh'"
+    check_subfile("references/a/b.md", true)?
+}

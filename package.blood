@@ -1,0 +1,10 @@
+Package {
+    name: "autoharness-blood"
+    version: "0.1.0"
+    entry: "ah.main.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    ffi: Ffi { symbols: ["getpgrp", "killpg", "chmod"] }
+    deps: [
+        Dep { name: "tar", source: .Blood }
+    ]
+}

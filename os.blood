@@ -1,0 +1,560 @@
+/// Files, locks and paths with the behaviour of the Python calls the original makes: failures carry
+/// the exception's class and text, paths follow `pathlib`, writes are same-directory temp + fsync +
+/// rename.
+namespace ah.os
+
+/// Everything this program asks of the machine.
+pub bundle World = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live }
+
+pub shareable extern service Posix {
+    fn getpgrp() -> i32 = "getpgrp"
+    fn killpg(group: i32, sig: i32) -> i32 fails { std.os.Errno } = "killpg"
+    fn chmod(@ptr path: [u8], mode: u16) -> i32 fails { std.os.Errno } = "chmod"
+}
+
+/// A Python exception: `cls: msg`.
+pub struct Exc {
+    pub cls: str
+    pub msg: str
+    /// The errno of an `OSError`, else 0.
+    pub errno: i32 = 0
+    /// A referenced file that could not be read just now: worth another try later.
+    pub retry: bool = false
+}
+
+pub fn Exc.show(e: Exc) -> str { "${e.cls}: ${e.msg}" }
+pub fn Exc.is_os(e: Exc) -> bool { e.errno != 0 }
+pub fn Exc.is_value(e: Exc) -> bool { e.cls == "ValueError" || e.cls == "JSONDecodeError" || e.cls == "UnicodeDecodeError" || e.cls == "UnicodeEncodeError" }
+pub fn Exc.is_unicode(e: Exc) -> bool { e.cls == "UnicodeDecodeError" || e.cls == "UnicodeEncodeError" }
+
+pub fn value(msg: str) -> Exc { Exc { cls: "ValueError", msg: msg.clone() } }
+pub fn error(cls: str, msg: str) -> Exc { Exc { cls: cls.clone(), msg: msg.clone() } }
+
+pub fn os_error(code: i32, tail: str) -> Exc {
+    let cls: str = if code == std.os.ENOENT { "FileNotFoundError" } else if code == std.os.EPERM || code == std.os.EACCES { "PermissionError" } else if code == std.os.EEXIST { "FileExistsError" } else if code == std.os.ENOTDIR { "NotADirectoryError" } else if code == std.os.EISDIR { "IsADirectoryError" } else if code == std.os.EAGAIN { "BlockingIOError" } else if code == std.os.EPIPE { "BrokenPipeError" } else if code == std.os.ETIMEDOUT { "TimeoutError" } else { "OSError" }
+    Exc { cls, msg: "[Errno $code] ${(std.os.Errno { code }).message()}$tail", errno: code }
+}
+
+/// `OSError(code, msg)`.
+pub fn error_with(code: i32, msg: str) -> Exc {
+    let e = os_error(code, "")
+    Exc { cls: e.cls.clone(), msg: "[Errno $code] $msg", errno: code }
+}
+
+fn code_of(k: std.sys.IoKind) -> i32 {
+    match k {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Invalid => std.os.EINVAL,
+        .NotEmpty => std.os.ENOTEMPTY,
+        .TimedOut => std.os.ETIMEDOUT,
+        .BrokenPipe => std.os.EPIPE,
+        .UnexpectedEof => std.os.EIO,
+        .WouldBlock => std.os.EAGAIN,
+        .Other { code } => code,
+    }
+}
+
+pub fn of_io(e: std.sys.IoError, path: str) -> Exc {
+    os_error(code_of(e.kind), if path.len() > 0 { ": ${ah.text.repr(path)}" } else { "" })
+}
+
+// --- paths ---
+
+/// `str(Path(p))`: no empty or `.` parts, `..` kept.
+pub fn norm(p: str) -> str {
+    let root: str = if p.starts_with("//") && !p.starts_with("///") { "//" } else if p.starts_with("/") { "/" } else { "" }
+    let out: str = root.clone()
+    for part in p.split("/") {
+        if part.len() == 0 || part == "." { continue }
+        if out.len() > root.len() { out.push("/") }
+        out.push(part)
+    }
+    if out.len() == 0 { "." } else { out }
+}
+
+/// `Path(a) / b`.
+pub fn join(a: str, b: str) -> str {
+    if b.starts_with("/") { return norm(b) }
+    let left = norm(a)
+    let right = norm(b)
+    if right == "." { return left }
+    if left == "." { return right }
+    if left.ends_with("/") { "$left$right" } else { "$left/$right" }
+}
+
+pub fn parts(p: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if p.starts_with("/") { out.push("/") }
+    for part in p.split("/") { if part.len() > 0 && part != "." { out.push(part.clone()) } }
+    out
+}
+
+pub fn parent(p: str) -> str {
+    let q = norm(p)
+    let i = q.len()
+    while i > 0 && q.byte(i - 1) != '/' { i -= 1 }
+    if i == 0 { return "." }
+    if i == 1 { return "/" }
+    q[0..i - 1].clone()
+}
+
+pub fn name(p: str) -> str {
+    let q = norm(p)
+    let i = q.len()
+    while i > 0 && q.byte(i - 1) != '/' { i -= 1 }
+    if q == "." { "" } else { q[i..].clone() }
+}
+
+/// `path.is_relative_to(base)` for two normal paths.
+pub fn within(path: str, base: str) -> bool {
+    path == base || (path.starts_with(base) && (base.ends_with("/") || path.byte(base.len()) == '/')) || base == "."
+}
+
+/// `path.relative_to(base)`, `"."` for the base itself.
+pub fn relative(path: str, base: str) -> Option<str> {
+    if !within(path, base) { return .None }
+    if path == base { return .Some(".") }
+    if base.ends_with("/") { return .Some(path[base.len()..].clone()) }
+    .Some(path[base.len() + 1..].clone())
+}
+
+pub fn home() -> str needs { World } {
+    let h = std.sys.Env.var("HOME") ?? ""
+    if h.len() > 0 { norm(h) } else { "/" }
+}
+
+/// `Path(p).expanduser()`; another user's home (`~name`) needs the password database.
+pub fn expanduser(p: str) -> str needs { World } fails { Exc } {
+    let q = norm(p)
+    if !q.starts_with("~") { return q }
+    if q == "~" { return home() }
+    if q.starts_with("~/") { return join(home(), q[2..].clone()) }
+    fail error("RuntimeError", "Could not determine home directory.")
+}
+
+pub fn cwd() -> str needs { World } {
+    std.sys.Fs.resolve(".") ?? "/"
+}
+
+/// `os.path.abspath`: `..` folded without looking at links.
+pub fn abspath(p: str) -> str needs { World } {
+    let full = if p.starts_with("/") { norm(p) } else { join(cwd(), p) }
+    let out: Vec<str> = []
+    for part in parts(full) {
+        if part == "/" { continue }
+        if part == ".." { let _ = out.pop() ?? "" } else { out.push(part.clone()) }
+    }
+    "/${ah.text.joined(out, "/")}"
+}
+
+/// `path.absolute()`.
+pub fn absolute(p: str) -> str needs { World } {
+    if p.starts_with("/") { norm(p) } else { join(cwd(), p) }
+}
+
+/// `path.resolve()`: links followed as far as the path exists, the rest kept.
+pub fn resolve(p: str) -> str needs { World } {
+    let todo = parts(if p.starts_with("/") { norm(p) } else { join(cwd(), p) })
+    todo.reverse()
+    let out: str = "/"
+    let links: u64 = 0
+    while todo.len() > 0 {
+        let part = todo.pop() ?? break
+        if part == "/" {
+            out = "/"
+            continue
+        }
+        if part == ".." {
+            out = parent(out)
+            continue
+        }
+        let next = join(out, part)
+        if links < 64 && is_symlink(next) {
+            let target: Option<str> = try { .Some(std.sys.Fs.read_link(next)?) } catch { _ => .None }
+            if target is .Some(t) {
+                links += 1
+                let more = parts(t)
+                while more.len() > 0 { todo.push(more.pop() ?? break) }
+                continue
+            }
+        }
+        out = next
+    }
+    out
+}
+
+// --- looking ---
+
+pub fn lstat(p: str) -> Option<std.sys.Stat> needs { World } {
+    try { .Some(std.sys.Fs.stat(p)?) } catch { _ => .None }
+}
+
+pub fn stat(p: str) -> std.sys.Stat needs { World } fails { Exc } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))? } catch { e => fail of_io(e, p) }
+}
+
+pub fn exists(p: str) -> bool needs { World } {
+    try {
+        let _ = stat(p)?
+        true
+    } catch { _ => false }
+}
+
+fn is_kind(p: str, k: std.sys.FileKind) -> bool needs { World } {
+    try { stat(p)?.kind == k } catch { _ => false }
+}
+
+pub fn is_file(p: str) -> bool needs { World } { is_kind(p, .File) }
+pub fn is_dir(p: str) -> bool needs { World } { is_kind(p, .Dir) }
+pub fn is_symlink(p: str) -> bool needs { World } {
+    match lstat(p) { .Some(s) => s.kind == .Symlink, .None => false }
+}
+
+pub fn list(p: str) -> Vec<str> needs { World } fails { Exc } {
+    let entries = try { std.sys.Fs.list(p)? } catch { e => fail of_io(e, p) }
+    let out: Vec<str> = []
+    for e in entries { out.push(e.name.clone()) }
+    out
+}
+
+pub fn list_or_empty(p: str) -> Vec<str> needs { World } {
+    try { list(p)? } catch { _ => [] }
+}
+
+/// The names `n` for which `dir/n/SKILL.md` stands, sorted: `sorted(dir.glob("*/SKILL.md"))`.
+pub fn skills_in(dir: str) -> Vec<str> needs { World } {
+    let out: Vec<str> = []
+    for n in list_or_empty(dir) {
+        let d = join(dir, n)
+        if is_dir(d) && lstat("$d/SKILL.md").is_some() { out.push(n.clone()) }
+    }
+    out
+}
+
+/// The files of `dir` whose name ends in `suffix`, sorted.
+pub fn with_suffix(dir: str, suffix: str) -> Vec<str> needs { World } {
+    let out: Vec<str> = []
+    for n in list_or_empty(dir) { if n.ends_with(suffix) { out.push(n.clone()) } }
+    out
+}
+
+// --- reading ---
+
+pub fn read_bytes(p: str) -> std.bytes.Bytes needs { World } fails { Exc } {
+    let b = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(p, mut b)? } catch { e => fail of_io(e, p) }
+    b
+}
+
+/// The first byte that is no UTF-8, and Python's reason.
+fn decode_error(b: [u8]) -> Exc {
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b[i]
+        let n: u64 = if x < 0x80 { 1 } else if x >= 0xC2 && x < 0xE0 { 2 } else if x >= 0xE0 && x < 0xF0 { 3 } else if x >= 0xF0 && x < 0xF5 { 4 } else { 0 }
+        let why = if n == 0 { "invalid start byte" } else { "" }
+        let k: u64 = 1
+        while k < n && why.len() == 0 {
+            if i + k >= b.len() { why = "unexpected end of data" } else {
+                let y = b[i + k]
+                let lo: u8 = if k == 1 && x == 0xE0 { 0xA0 } else if k == 1 && x == 0xF0 { 0x90 } else { 0x80 }
+                let hi: u8 = if k == 1 && x == 0xED { 0x9F } else if k == 1 && x == 0xF4 { 0x8F } else { 0xBF }
+                if y < lo || y > hi { why = "invalid continuation byte" }
+            }
+            if why.len() == 0 { k += 1 }
+        }
+        if why.len() > 0 {
+            let where_ = if k > 1 { "bytes in position $i-${i + k - 1}" } else { "byte 0x${std.text.fmt_hex_u64(x.to_u64(), 2)} in position $i" }
+            return error("UnicodeDecodeError", "'utf-8' codec can't decode $where_: $why")
+        }
+        i += n
+    }
+    error("UnicodeDecodeError", "'utf-8' codec can't decode data")
+}
+
+/// `path.read_text(encoding="utf-8")`.
+pub fn read_text(p: str) -> str needs { World } fails { Exc } {
+    let b = read_bytes(p)?
+    let s = try { std.bytes.to_str(b.view_of())? } catch { _ => fail decode_error(b.view_of()) }
+    ah.text.newlines(s)
+}
+
+/// The same with `errors="replace"`.
+pub fn read_lossy(p: str) -> str needs { World } fails { Exc } {
+    ah.text.newlines(read_bytes(p)?.into_str_lossy())
+}
+
+pub fn read_json(p: str) -> ah.json.J needs { World } fails { Exc } { parse_json(read_text(p)?)? }
+
+pub fn parse_json(s: str) -> ah.json.J fails { Exc } {
+    try { ah.json.parse(s)? } catch {
+        ah.json.Bad { at } => {
+            let line = ah.text.count(s[0..at].clone(), "\n") + 1
+            let col = at
+            while col > 0 && s.byte(col - 1) != '\n' { col -= 1 }
+            let chars = ah.text.length(s[0..at].clone())
+            let column = ah.text.length(s[col..at].clone()) + 1
+            fail error("JSONDecodeError", "Expecting value: line $line column $column (char $chars)")
+        }
+    }
+}
+
+// --- writing ---
+
+pub fn mkdirs(p: str) needs { World } fails { Exc } {
+    if is_dir(p) { return }
+    try { std.sys.Fs.make_dir_all(p)? } catch { e => fail of_io(e, p) }
+}
+
+fn random_name() -> str needs { World } fails { Exc } {
+    let bytes = try { std.sys.Random.bytes(8)? } catch { e => fail os_error(e.code, "") }
+    let letters = "abcdefghijklmnopqrstuvwxyz0123456789_"
+    let out: str = ""
+    for b in bytes {
+        let i = b.to_u64() % 37
+        out.push(letters[i..i + 1])
+    }
+    out
+}
+
+/// 32 random hex digits: `uuid.uuid4().hex`.
+pub fn uuid4() -> str needs { World } fails { Exc } {
+    let b = try { std.sys.Random.bytes(16)? } catch { e => fail os_error(e.code, "") }
+    b[6] = (b[6] & 0x0F) | 0x40
+    b[8] = (b[8] & 0x3F) | 0x80
+    ah.text.hex(b)
+}
+
+fn close(move fd: std.os.Fd) needs { World } {
+    try { std.sys.Fs.close(move fd)? } catch { _ => {} }
+}
+
+pub fn open(p: str, how: std.sys.OpenHow, mode: u32) -> std.os.Fd from {} needs { World } fails { Exc } {
+    try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p), how, mode)? } catch { e => fail of_io(e, p) }
+}
+
+fn fill(tmp: str, bytes: [u8], mode: Option<u16>) needs { World, Posix } fails { Exc } {
+    let fd = open(tmp, .CreateNew, 384)?
+    defer close(move fd)
+    if mode is .Some(m) {
+        chmod(tmp, m)?
+    }
+    try { std.sys.Fs.write_all(fd, bytes)? } catch { e => fail of_io(e, "") }
+    try { std.sys.Fs.sync(fd, .Ordered)? } catch { e => fail of_io(e, "") }
+}
+
+pub fn chmod(p: str, mode: u16) needs { Posix } fails { Exc } {
+    let z = std.bytes.Bytes.with_capacity(p.len() + 1)
+    z.push_str(p)
+    z.push_byte(0)
+    try { let _ = Posix.chmod(z.view_of(), mode)? } catch { e => fail os_error(e.code, ": ${ah.text.repr(p)}") }
+}
+
+/// Replaces `p` whole: a reader sees the old bytes or the new ones. A new file is 0600, an existing
+/// one keeps its mode.
+pub fn write_atomic(p: str, bytes: [u8]) needs { World, Posix } fails { Exc } {
+    let dir = parent(p)
+    mkdirs(dir)?
+    let mode: Option<u16> = try { .Some(stat(p)?.mode & 0xFFF) } catch { e => if e.errno == std.os.ENOENT { .None } else { fail e } }
+    let tmp = "${join(dir, name(p))}.${random_name()?}.tmp"
+    try {
+        fill(tmp, bytes, mode)?
+        rename(tmp, p)?
+    } catch { e => {
+        try { std.sys.Fs.remove(tmp)? } catch { _ => {} }
+        fail e
+    } }
+}
+
+pub fn write_text(p: str, s: str) needs { World, Posix } fails { Exc } {
+    encodable(s)?
+    write_atomic(p, s)?
+}
+
+/// Python cannot write a lone surrogate as UTF-8.
+pub fn encodable(s: str) fails { Exc } {
+    if ah.text.surrogate_at(s) is .Some(bad) {
+        fail error("UnicodeEncodeError", "'utf-8' codec can't encode character '\\u${std.text.fmt_hex_u64(bad.1.to_u64(), 4)}' in position ${bad.0}: surrogates not allowed")
+    }
+}
+
+pub fn rename(from: str, to: str) needs { World } fails { Exc } {
+    try { std.sys.Fs.rename(from, to)? } catch { e => fail of_pair(e, from, to) }
+}
+
+fn of_pair(e: std.sys.IoError, from: str, to: str) -> Exc { os_error(code_of(e.kind), ": ${ah.text.repr(from)} -> ${ah.text.repr(to)}") }
+
+pub fn unlink(p: str) needs { World } fails { Exc } {
+    try { std.sys.Fs.remove(p)? } catch { e => fail of_io(e, p) }
+}
+
+/// One appended line. A tail torn by a crash has no newline, so the line starts on a fresh one.
+pub fn append_line(p: str, line: str) needs { World } fails { Exc } {
+    encodable(line)?
+    let text = std.bytes.Bytes.with_capacity(line.len() + 2)
+    let size: u64 = try { stat(p)?.len } catch { _ => 0 }
+    if size > 0 {
+        let fd = open(p, .Read, 0)?
+        defer close(move fd)
+        let last = std.bytes.Bytes.new()
+        try { let _ = std.sys.Fs.read_at(fd, size - 1, 1, mut last)? } catch { e => fail of_io(e, "") }
+        if last.len() == 1 && last.view_of()[0] != '\n' { text.push_byte('\n') }
+    }
+    text.push_str(line)
+    text.push_byte('\n')
+    append_raw(p, text.view_of())?
+}
+
+pub fn append_raw(p: str, bytes: [u8]) needs { World } fails { Exc } {
+    let fd = open(p, .Append, 438)?
+    defer close(move fd)
+    try { std.sys.Fs.write_all(fd, bytes)? } catch { e => fail of_io(e, "") }
+}
+
+// --- locks ---
+
+/// Waits for the lock file at `p`; closing the descriptor gives it back.
+pub fn lock(p: str) -> std.os.Fd from {} needs { World } fails { Exc } {
+    mkdirs(parent(p))?
+    let fd = open(p, .Truncate, 438)?
+    let bad: Option<Exc> = try {
+        std.sys.Fs.lock(fd, .Exclusive)?
+        .None
+    } catch { e => .Some(of_io(e, "")) }
+    if bad is .Some(e) {
+        close(move fd)
+        fail e
+    }
+    move fd
+}
+
+pub fn unlock(move fd: std.os.Fd) needs { World } { close(move fd) }
+
+/// Whether some process holds the lock at `p` right now.
+pub fn held(p: str) -> bool needs { World } fails { Exc } {
+    mkdirs(parent(p))?
+    let fd = open(p, .Truncate, 438)?
+    defer close(move fd)
+    try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        false
+    } catch { _ => true }
+}
+
+/// Writes to stdout.
+pub fn print(s: str) needs { World } fails { Exc } { try { std.sys.Stdio.write_out(s)? } catch { e => fail of_io(e, "") } }
+
+pub fn complain(s: str) needs { World } { std.sys.Stdio.eprintln(s) }
+
+/// The answer of a short helper program, `None` when it cannot run, fails or outlives 5 s.
+pub fn ask(program: str, args: [str], dir: str) -> Option<str> needs { World } {
+    let c = std.sys.command(program)
+    for a in args { c.args.push(a.clone()) }
+    c.cwd = dir.clone()
+    c.timeout_ns = 5_000_000_000
+    try {
+        let out = std.sys.run_bytes(c, 1_048_576)?
+        if out.status is .Code { code } && code == 0 { .Some(ah.text.newlines(std.text.from_utf8_lossy(out.stdout))) } else { .None }
+    } catch { _ => .None }
+}
+
+/// This process's environment with `extra` set, as `KEY=VALUE` lines.
+pub fn environ(extra: [(str, str)]) -> Vec<str> needs { World } {
+    let out: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let key = std.text.from_utf8_lossy(e.key.view_of())
+        let ours = key.len() == 0
+        for x in extra { if x.0 == key { ours = true } }
+        if !ours { out.push("$key=${std.text.from_utf8_lossy(e.value.view_of())}") }
+    }
+    for x in extra { out.push("${x.0}=${x.1}") }
+    out
+}
+
+/// A finished child: its exit code (negative for a signal) and what it wrote to stderr.
+pub struct Child { pub code: i64, pub stderr: str }
+
+/// Runs a program on `input` and waits. `timeout` of 0 means none; stderr is kept only on request.
+pub fn run(argv: [str], env: Vec<str>, dir: str, input: str, keep: bool, timeout: u64) -> Child needs { World } fails { Exc } {
+    let cmd = std.sys.command(argv[0])
+    for a in argv[1..] { cmd.args.push(a.clone()) }
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = timeout
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: if keep { std.sys.Stream.Capture } else { std.sys.Stream.Null }, own_group: false, reset_sigpipe: true }
+    let c = try { std.sys.spawn_io(cmd, opts)? } catch { e => fail of_io(e, argv[0]) }
+    // A child that does not read its input is no failure.
+    try { c.write_all(input)? } catch { _ => {} }
+    c.close_stdin()
+    let err = std.bytes.Bytes.new()
+    while keep {
+        let n = try { c.read_stderr_some(mut err)? } catch { _ => 0 }
+        if n == 0 { break }
+    }
+    let status = try { (move c).wait()? } catch { e => fail of_io(e, argv[0]) }
+    let code: i64 = match status {
+        .Code { code: n } => n.to_i64(),
+        .Signal { number } => -(number.to_i64()),
+        .Unknown => 1,
+    }
+    Child { code, stderr: ah.text.newlines(err.into_str_lossy()) }
+}
+
+/// Starts this program again with `args` in its own session, and does not wait for it.
+pub fn detach(args: [str]) needs { World } fails { Exc } {
+    let me = try { std.sys.Process.self_path()? } catch { e => fail of_io(e, "") }
+    let cmd = std.sys.command(me)
+    for a in args { cmd.args.push(a.clone()) }
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let c = try { std.sys.spawn_io(cmd, opts)? } catch { e => fail of_io(e, me) }
+    match (move c).detach() {
+        .Ok(_) => {},
+        .Err(e) => {
+            let std.sys.IoDetachError { child, error: _ } = move e
+            (move child).abort()
+        },
+    }
+}
+
+test "paths follow pathlib" {
+    assert norm("a//b/./c/") == "a/b/c" && norm("") == "." && norm("/") == "/" && norm("../x") == "../x"
+    assert join("a", "/b") == "/b" && join("/a", "b/c") == "/a/b/c" && join("a", ".") == "a"
+    assert parent("/a/b") == "/a" && parent("a") == "." && parent("/a") == "/" && name("/a/b") == "b"
+    assert within("/a/b", "/a") && !within("/ab", "/a") && within("/a", "/a")
+    assert (relative("/a/b/c", "/a") ?? "") == "b/c"
+}
+
+test "writes, locks and failures" {
+    provide { World, Posix } {
+        let t = std.test.TempDir.with_prefix("ah-os")?
+        defer std.test.TempDir.close_quiet(move t)
+        let d = t.path()
+        let f = "$d/x/y.txt"
+        write_text(f, "one")?
+        assert read_text(f)? == "one"
+        assert (stat(f)?.mode & 0o777) == 0o600
+        chmod(f, 0o640)?
+        write_text(f, "two\r\n")?
+        assert read_text(f)? == "two\n" && (stat(f)?.mode & 0o777) == 0o640
+        append_raw(f, "torn")?
+        append_line(f, "line")?
+        assert read_text(f)? == "two\ntorn\nline\n"
+        assert list("$d/x")? == ["y.txt"]
+        let lk = lock("$d/l")?
+        let busy = held("$d/l") ?? false
+        unlock(move lk)
+        assert busy
+        assert !held("$d/l")?
+        std.sys.Fs.symlink("$d/x", "$d/ln")?
+        assert resolve("$d/ln/../x/none/a") == "${resolve(d)}/x/none/a"
+        let msg = try {
+            let _ = read_text("$d/none")?
+            ""
+        } catch { e => e.show() }
+        assert msg == "FileNotFoundError: [Errno 2] No such file or directory: '$d/none'"
+    }
+}

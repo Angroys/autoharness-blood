@@ -1,0 +1,144 @@
+/// Every knob of the original, read from the same `AUTOHARNESS_*` variables with the same defaults,
+/// floors and warnings.
+namespace ah.config
+
+pub const GLOBAL: str = "global"
+pub const PROJECT: str = "project"
+
+pub const RECORD_BYTES: u64 = 4_000
+pub const WINDOW_BYTES: u64 = 200_000
+pub const DIGEST_RECORD_CHARS: u64 = 200
+pub const DIGEST_BYTES: u64 = 20_000
+pub const MAX_BODY_BYTES: u64 = 100_000
+pub const SESSION_INDEX_MAX_BYTES: u64 = 1_600
+pub const MAX_FILES: u64 = 8
+pub const MAX_FILE_BYTES: u64 = 64_000
+pub const MAX_FILES_TOTAL_BYTES: u64 = 256_000
+
+pub const CHILD_ENV: str = "AUTOHARNESS_CHILD_SESSION"
+pub const RUN_ID_ENV: str = "AUTOHARNESS_RUN_ID"
+pub const PROJECT_ROOT_ENV: str = "AUTOHARNESS_PROJECT_ROOT"
+pub const INTERACTIVE: str = "interactive"
+pub const REFLECTOR: str = "autoharness:reflector"
+pub const CURATOR: str = "autoharness:curator"
+
+pub struct Cfg {
+    pub reflect_every: i64 = 50
+    pub min_flush: i64 = 1
+    pub consolidate_every: i64 = 250
+    pub digest_exchanges: i64 = 20
+    pub body_max_lines: i64 = 25
+    pub desc_max_chars: i64 = 1024
+    pub index_desc_max: i64 = 60
+    pub index_suspended: bool = false
+    pub index_body_paths: bool = false
+    pub disable_global: bool = false
+    pub maturity_global: i64 = 300
+    pub maturity_project: i64 = 100
+    pub capacity_global: i64 = 20
+    pub capacity_project: i64 = 50
+    pub graduation_suspended: bool = false
+    pub snapshot_keep: i64 = 5
+    pub notify: str = ""
+    pub notify_cmd: str = ""
+    pub notify_timeout: i64 = 5
+    pub prefix: str = ""
+    pub isolation: bool = false
+    pub carrier: str = "bundle"
+    pub reflector_model: Option<str> = .None
+    pub curator_model: Option<str> = .None
+    /// Set in a session this program launched: it must not feed itself.
+    pub child: bool = false
+}
+
+/// What a run works with: the knobs, the two layer roots, the compiled rules.
+pub struct Ctx {
+    pub cfg: Cfg
+    pub global: str = ""
+    pub project: str = ""
+    pub rules: ah.redact.Rules
+}
+
+pub fn Ctx.root(cx: Ctx, layer: str) -> str { if layer == GLOBAL { cx.global.clone() } else { cx.project.clone() } }
+
+/// The layers this deployment may inspect and manage.
+pub fn Ctx.layers(cx: Ctx) -> Vec<str> { if cx.cfg.disable_global { [PROJECT] } else { [GLOBAL, PROJECT] } }
+
+fn warn(s: str) needs { ah.os.World } { ah.os.complain("autoharness-blood: UserWarning: $s") }
+
+fn int(name: str, default: i64, min: Option<i64>) -> i64 needs { ah.os.World } {
+    let raw = std.sys.Env.var(name) ?? return default
+    let v = ah.text.parse_int(raw) ?? {
+        warn("$name=${ah.text.repr(raw)} is not a valid integer; using default $default")
+        return default
+    }
+    if min is .Some(m) && v < m {
+        warn("$name=$v is below the minimum $m; using default $default")
+        return default
+    }
+    v
+}
+
+fn flag(name: str) -> bool needs { ah.os.World } {
+    let v = int(name, 0, .None)
+    if v != 0 && v != 1 {
+        warn("$name=$v should be 0 or 1; using default 0")
+        return false
+    }
+    v == 1
+}
+
+fn text(name: str) -> Option<str> needs { ah.os.World } {
+    let raw = std.sys.Env.var(name) ?? return .None
+    let v = ah.text.strip(raw)
+    if v.len() == 0 {
+        warn("$name is empty; using the agent default")
+        return .None
+    }
+    .Some(v)
+}
+
+/// In the original's order, so warnings come out in the same order too.
+pub fn load() -> Cfg needs { ah.os.World } {
+    let c = Cfg {}
+    c.reflect_every = int("AUTOHARNESS_REFLECT_EVERY_N", 50, .Some(1))
+    c.min_flush = int("AUTOHARNESS_MIN_FLUSH_N", 1, .Some(1))
+    c.consolidate_every = int("AUTOHARNESS_CONSOLIDATE_EVERY_N", 250, .Some(0))
+    c.digest_exchanges = int("AUTOHARNESS_DIGEST_EXCHANGES", 20, .Some(1))
+    c.body_max_lines = int("AUTOHARNESS_SKILL_BODY_MAX_LINES", 25, .Some(1))
+    c.desc_max_chars = int("AUTOHARNESS_SKILL_DESC_MAX_CHARS", 1024, .None)
+    c.index_desc_max = int("AUTOHARNESS_INDEX_DESC_MAX_CHARS", 60, .Some(4))
+    c.index_suspended = flag("AUTOHARNESS_INDEX_SUSPENDED")
+    c.index_body_paths = flag("AUTOHARNESS_INDEX_BODY_PATHS")
+    c.disable_global = flag("AUTOHARNESS_DISABLE_GLOBAL")
+    c.maturity_global = int("AUTOHARNESS_MATURITY_GLOBAL", 300, .Some(0))
+    c.maturity_project = int("AUTOHARNESS_MATURITY_PROJECT", 100, .Some(0))
+    c.capacity_global = int("AUTOHARNESS_CAPACITY_GLOBAL", 20, .Some(0))
+    c.capacity_project = int("AUTOHARNESS_CAPACITY_PROJECT", 50, .Some(0))
+    c.graduation_suspended = flag("AUTOHARNESS_GRADUATION_SUSPENDED")
+    c.snapshot_keep = int("AUTOHARNESS_SNAPSHOT_KEEP", 5, .Some(0))
+    c.notify = std.text.lower(ah.text.strip(std.sys.Env.var("AUTOHARNESS_NOTIFY") ?? ""))
+    c.notify_cmd = std.sys.Env.var("AUTOHARNESS_NOTIFY_CMD") ?? ""
+    c.notify_timeout = std.num.max(1, int("AUTOHARNESS_NOTIFY_TIMEOUT_S", 5, .None))
+    c.prefix = std.sys.Env.var("AUTOHARNESS_SKILL_PREFIX") ?? ""
+    c.isolation = flag("AUTOHARNESS_CHILD_ISOLATION")
+    c.carrier = std.sys.Env.var("AUTOHARNESS_CARRIER") ?? "bundle"
+    c.reflector_model = text("AUTOHARNESS_REFLECTOR_MODEL")
+    c.curator_model = text("AUTOHARNESS_CURATOR_MODEL")
+    c.child = (std.sys.Env.var(CHILD_ENV) ?? "").len() > 0
+    c
+}
+
+/// A context over two roots.
+pub fn over(move cfg: Cfg, project: str, global: str) -> Ctx {
+    Ctx { cfg, global: global.clone(), project: project.clone(), rules: ah.redact.Rules.new() }
+}
+
+/// A context over the roots the environment names.
+pub fn open() -> Ctx needs { ah.os.World } fails { ah.os.Exc } { rooted(load())? }
+
+pub fn rooted(move cfg: Cfg) -> Ctx needs { ah.os.World } fails { ah.os.Exc } {
+    let global = ah.layer.default_root(GLOBAL)?
+    let project = ah.layer.default_root(PROJECT)?
+    over(cfg, project, global)
+}

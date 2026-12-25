@@ -1,0 +1,404 @@
+/// Splits Python source into tokens the way CPython's tokenizer does, indentation, nested f-strings
+/// and all. Only good enough to say whether a file parses: tokens carry their place, not a value.
+namespace ah.pylex
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Name
+    Keyword
+    Number
+    /// A plain string; bytes and template strings may not be mixed with it.
+    Text
+    Bytes
+    Open
+    OpenTemplate
+    Close
+    Op
+    Newline
+    Indent
+    Dedent
+    End
+}
+
+@derive(Copy)
+pub struct Tok { pub kind: Kind, pub from: u64, pub to: u64 }
+
+pub struct Bad { pub at: u64 }
+
+const MAX_LEVEL: u64 = 200
+
+struct Lex { at: u64, toks: Vec<Tok>, brackets: Vec<u8>, cols: Vec<u64>, alts: Vec<u64>, nested: u64 }
+
+const KEYWORDS: [str; 35] = [
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def",
+    "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is",
+    "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
+]
+
+fn peek(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0 } }
+
+fn letter(c: u32) -> bool { c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+fn name_start(c: u32) -> bool { letter(c) || (c > 127 && ah.tables.within(ah.tables.NAME_START, c)) }
+fn name_part(c: u32) -> bool { letter(c) || (c >= '0' && c <= '9') || (c > 127 && ah.tables.within(ah.tables.NAME_PART, c)) }
+
+fn name_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        let p = ah.text.at(b, i)
+        if !name_part(p.c) { break }
+        i += p.n
+    }
+    i
+}
+
+pub fn scan(s: str) -> Vec<Tok> fails { Bad } {
+    let b: [u8] = s
+    for i in 0..b.len() { if b[i] == 0 { fail Bad { at: i } } }
+    let lx = Lex { at: 0, toks: [], brackets: [], cols: [0], alts: [0], nested: 0 }
+    let fresh = true
+    while true {
+        if fresh {
+            fresh = false
+            if !indentation(b, mut lx)? { fresh = true; if lx.at >= b.len() { break } else { continue } }
+        }
+        blanks(b, mut lx)?
+        if lx.at >= b.len() { break }
+        let c = b[lx.at]
+        if c == '\n' || c == '\r' {
+            let from = lx.at
+            newline(b, mut lx)
+            if lx.brackets.len() == 0 {
+                lx.toks.push(Tok { kind: .Newline, from, to: lx.at })
+                fresh = true
+            }
+            continue
+        }
+        token(s, b, mut lx)?
+    }
+    if lx.brackets.len() > 0 { fail Bad { at: b.len() } }
+    let end = b.len()
+    if lx.toks.len() > 0 && lx.toks[lx.toks.len() - 1].kind != .Newline && lx.toks[lx.toks.len() - 1].kind != .Dedent { lx.toks.push(Tok { kind: .Newline, from: end, to: end }) }
+    for _ in 1..lx.cols.len() { lx.toks.push(Tok { kind: .Dedent, from: end, to: end }) }
+    lx.toks.push(Tok { kind: .End, from: end, to: end })
+    lx.toks.clone()
+}
+
+fn newline(b: [u8], mut lx: Lex) { lx.at += if b[lx.at] == '\r' && peek(b, lx.at + 1) == '\n' { 2 } else { 1 } }
+
+/// Reads a line's margin; false for a blank or comment line, which is skipped whole.
+fn indentation(b: [u8], mut lx: Lex) -> bool fails { Bad } {
+    let col: u64 = 0
+    let alt: u64 = 0
+    while lx.at < b.len() {
+        let c = b[lx.at]
+        if c == ' ' {
+            col += 1
+            alt += 1
+        } else if c == '\t' {
+            col = (col / 8 + 1) * 8
+            alt += 1
+        } else if c == 12 {
+            col = 0
+            alt = 0
+        } else if c == '\\' && (peek(b, lx.at + 1) == '\n' || peek(b, lx.at + 1) == '\r') {
+            // A continued margin keeps the first line's width.
+            lx.at += 1
+            newline(b, mut lx)
+            while peek(b, lx.at) == ' ' || peek(b, lx.at) == '\t' || peek(b, lx.at) == 12 { lx.at += 1 }
+            if lx.at >= b.len() { fail Bad { at: lx.at } }
+            break
+        } else { break }
+        lx.at += 1
+    }
+    if lx.at >= b.len() { return false }
+    let c = b[lx.at]
+    if c == '#' { while lx.at < b.len() && b[lx.at] != '\n' && b[lx.at] != '\r' { lx.at += 1 } }
+    if lx.at >= b.len() { return false }
+    if b[lx.at] == '\n' || b[lx.at] == '\r' {
+        newline(b, mut lx)
+        return false
+    }
+    let top = lx.cols.len() - 1
+    if col == lx.cols[top] {
+        if alt != lx.alts[top] { fail Bad { at: lx.at } }
+    } else if col > lx.cols[top] {
+        if alt <= lx.alts[top] || lx.cols.len() >= 100 { fail Bad { at: lx.at } }
+        lx.cols.push(col)
+        lx.alts.push(alt)
+        lx.toks.push(Tok { kind: .Indent, from: lx.at, to: lx.at })
+    } else {
+        while lx.cols.len() > 1 && col < lx.cols[lx.cols.len() - 1] {
+            lx.cols.truncate(lx.cols.len() - 1)
+            lx.alts.truncate(lx.alts.len() - 1)
+            lx.toks.push(Tok { kind: .Dedent, from: lx.at, to: lx.at })
+        }
+        if col != lx.cols[lx.cols.len() - 1] || alt != lx.alts[lx.alts.len() - 1] { fail Bad { at: lx.at } }
+    }
+    true
+}
+
+/// Skips spaces, comments and continued lines.
+fn blanks(b: [u8], mut lx: Lex) fails { Bad } {
+    while lx.at < b.len() {
+        let c = b[lx.at]
+        if c == ' ' || c == '\t' || c == 12 { lx.at += 1 } else if c == '#' {
+            while lx.at < b.len() && b[lx.at] != '\n' && b[lx.at] != '\r' { lx.at += 1 }
+        } else if c == '\\' {
+            lx.at += 1
+            if lx.at >= b.len() || (b[lx.at] != '\n' && b[lx.at] != '\r') { fail Bad { at: lx.at } }
+            newline(b, mut lx)
+            if lx.at >= b.len() { fail Bad { at: lx.at } }
+        } else { break }
+    }
+}
+
+fn put(mut lx: Lex, kind: Kind, from: u64, to: u64) {
+    lx.toks.push(Tok { kind, from, to })
+    lx.at = to
+}
+
+/// One token that is no line end.
+fn token(s: str, b: [u8], mut lx: Lex) fails { Bad } {
+    let from = lx.at
+    let p = ah.text.at(b, from)
+    let c = b[from]
+    if name_start(p.c) {
+        let end = name_end(b, from)
+        let q = peek(b, end)
+        if (q == '"' || q == '\'') && end - from <= 2 && prefix(b[from..end]) { return string(s, b, mut lx, from, end)? }
+        put(mut lx, if ah.text.contains(KEYWORDS, s[from..end]) { Kind.Keyword } else { Kind.Name }, from, end)
+        return
+    }
+    if (c >= '0' && c <= '9') || (c == '.' && ah.text.is_ascii_digit(peek(b, from + 1))) { return number(s, b, mut lx)? }
+    if c == '"' || c == '\'' { return string(s, b, mut lx, from, from)? }
+    if c == '(' || c == '[' || c == '{' {
+        if lx.brackets.len() >= MAX_LEVEL { fail Bad { at: from } }
+        lx.brackets.push(c)
+        put(mut lx, .Op, from, from + 1)
+        return
+    }
+    if c == ')' || c == ']' || c == '}' {
+        let open = lx.brackets.pop() ?? fail Bad { at: from }
+        if !((open == '(' && c == ')') || (open == '[' && c == ']') || (open == '{' && c == '}')) { fail Bad { at: from } }
+        put(mut lx, .Op, from, from + 1)
+        return
+    }
+    for op in ["**=", "//=", ">>=", "<<=", "...", "!=", "->", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "@=", "==", "<=", ">=", "<<", ">>", "**", "//", ":="] {
+        if s[from..].starts_with(op) {
+            put(mut lx, .Op, from, from + op.len())
+            return
+        }
+    }
+    if !"+-*/%@&|^~<>=.,:;".contains(s[from..from + p.n]) { fail Bad { at: from } }
+    put(mut lx, .Op, from, from + 1)
+}
+
+fn low(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+fn prefix(p: [u8]) -> bool {
+    let x = low(p[0])
+    if p.len() == 1 { return x == 'r' || x == 'b' || x == 'u' || x == 'f' || x == 't' }
+    let y = low(p[1])
+    (x == 'r' && (y == 'b' || y == 'f' || y == 't')) || (y == 'r' && (x == 'b' || x == 'f' || x == 't'))
+}
+
+fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (low(c) >= 'a' && low(c) <= 'f') }
+
+fn fits(c: u8, base: u8) -> bool { if base == 'x' { is_hex(c) } else if base == 'o' { c >= '0' && c <= '7' } else if base == 'b' { c == '0' || c == '1' } else { c >= '0' && c <= '9' } }
+
+/// Digits with single underscores between them; false when there are none.
+fn digits(b: [u8], mut i: u64, base: u8) -> bool fails { Bad } {
+    if !fits(peek(b, i), base) { return false }
+    while true {
+        while fits(peek(b, i), base) { i += 1 }
+        if peek(b, i) != '_' { return true }
+        i += 1
+        if !fits(peek(b, i), base) { fail Bad { at: i } }
+    }
+    true
+}
+
+fn number(s: str, b: [u8], mut lx: Lex) fails { Bad } {
+    let from = lx.at
+    let i = from
+    let base = low(peek(b, i + 1))
+    if b[i] == '0' && (base == 'x' || base == 'o' || base == 'b') {
+        i += 2
+        if peek(b, i) == '_' { i += 1 }
+        if !digits(b, mut i, base)? || ah.text.is_ascii_digit(peek(b, i)) { fail Bad { at: i } }
+        return number_end(s, b, mut lx, i)?
+    }
+    let whole = digits(b, mut i, 'd')?
+    let int_end = i
+    let real = false
+    if peek(b, i) == '.' {
+        i += 1
+        real = true
+        let _ = digits(b, mut i, 'd')?
+    }
+    if low(peek(b, i)) == 'e' {
+        let k = i + 1
+        if peek(b, k) == '+' || peek(b, k) == '-' {
+            k += 1
+            if !ah.text.is_ascii_digit(peek(b, k)) { fail Bad { at: k } }
+        }
+        if ah.text.is_ascii_digit(peek(b, k)) {
+            i = k
+            let _ = digits(b, mut i, 'd')?
+            real = true
+        }
+    }
+    if low(peek(b, i)) == 'j' {
+        i += 1
+        real = true
+    }
+    if whole && !real && b[from] == '0' { for k in from..int_end { if b[k] != '0' && b[k] != '_' { fail Bad { at: from } } } }
+    number_end(s, b, mut lx, i)?
+}
+
+/// A name may not follow a number directly, some keywords may.
+fn number_end(s: str, b: [u8], mut lx: Lex, i: u64) fails { Bad } {
+    if i < b.len() && name_part(ah.text.at(b, i).c) {
+        let ok = false
+        for w in ["and", "else", "for", "if", "in", "is", "not", "or"] { if s[i..].starts_with(w) { ok = true } }
+        if !ok { fail Bad { at: i } }
+    }
+    put(mut lx, .Number, lx.at, i)
+}
+
+/// Checks the escape after a backslash at `i` and steps over it.
+fn escape(b: [u8], mut i: u64, bytes: bool) fails { Bad } {
+    let c = peek(b, i + 1)
+    let want: u64 = if c == 'x' { 2 } else if bytes { 0 } else if c == 'u' { 4 } else if c == 'U' { 8 } else { 0 }
+    if want > 0 {
+        let v: u64 = 0
+        for k in 0..want {
+            let h = peek(b, i + 2 + k)
+            if !is_hex(h) { fail Bad { at: i } }
+            v = v * 16 + (if h <= '9' { h - '0' } else { low(h) - 'a' + 10 }).to_u64()
+        }
+        if v > 0x10FFFF { fail Bad { at: i } }
+        i += 2 + want
+        return
+    }
+    if c == 'N' && !bytes {
+        let k = i + 3
+        if peek(b, i + 2) != '{' || peek(b, k) == '}' { fail Bad { at: i } }
+        while k < b.len() && b[k] != '}' && b[k] != '\n' && b[k] != '"' && b[k] != '\'' { k += 1 }
+        if peek(b, k) != '}' { fail Bad { at: i } }
+        i = k + 1
+        return
+    }
+    i += 2
+}
+
+fn closes(b: [u8], i: u64, q: u8, n: u64) -> bool { peek(b, i) == q && (n == 1 || (peek(b, i + 1) == q && peek(b, i + 2) == q)) }
+
+fn string(s: str, b: [u8], mut lx: Lex, from: u64, at: u64) fails { Bad } {
+    let raw = false
+    let bytes = false
+    let live = false
+    let template = false
+    for k in from..at {
+        let c = low(b[k])
+        if c == 'r' { raw = true }
+        if c == 'b' { bytes = true }
+        if c == 'f' || c == 't' { live = true }
+        if c == 't' { template = true }
+    }
+    let q = b[at]
+    let n: u64 = if closes(b, at, q, 3) { 3 } else { 1 }
+    if live {
+        lx.nested += 1
+        if lx.nested > 100 { fail Bad { at } }
+        put(mut lx, if template { Kind.OpenTemplate } else { Kind.Open }, from, at + n)
+        live_text(s, b, mut lx, q, n, raw, 0)?
+        lx.nested -= 1
+        return
+    }
+    let i = at + n
+    while true {
+        if i >= b.len() { fail Bad { at: from } }
+        let c = b[i]
+        if c == q && closes(b, i, q, n) { break }
+        if (c == '\n' || c == '\r') && n == 1 { fail Bad { at: i } }
+        if bytes && c > 127 { fail Bad { at: i } }
+        if c == '\\' {
+            if i + 1 >= b.len() { fail Bad { at: i } }
+            if raw { i += 2 } else { escape(b, mut i, bytes)? }
+            // `\` before CRLF continues over both.
+            if n == 1 && b[i - 1] == '\r' && peek(b, i) == '\n' { i += 1 }
+        } else { i += 1 }
+    }
+    put(mut lx, if bytes { Kind.Bytes } else { Kind.Text }, from, i + n)
+}
+
+/// The text of an f-string up to its quotes, or of a format spec up to its `}`, and the fields in it.
+fn live_text(s: str, b: [u8], mut lx: Lex, q: u8, n: u64, raw: bool, spec: u64) fails { Bad } {
+    let i = lx.at
+    while true {
+        if i >= b.len() { fail Bad { at: i } }
+        let c = b[i]
+        if c == q && closes(b, i, q, n) {
+            if spec > 0 { fail Bad { at: i } }
+            put(mut lx, .Close, i, i + n)
+            return
+        }
+        if (c == '\n' || c == '\r') && n == 1 { fail Bad { at: i } }
+        if c == '\\' && !raw && peek(b, i + 1) != '{' && peek(b, i + 1) != '}' {
+            if i + 1 >= b.len() { fail Bad { at: i } }
+            escape(b, mut i, false)?
+        } else if c == '\\' {
+            i += if peek(b, i + 1) == '{' || peek(b, i + 1) == '}' { 1 } else { 2 }
+        } else if c == '{' {
+            if peek(b, i + 1) == '{' && spec == 0 {
+                i += 2
+                continue
+            }
+            lx.at = i
+            field(s, b, mut lx, q, n, raw, spec)?
+            i = lx.at
+        } else if c == '}' {
+            if spec > 0 {
+                lx.at = i
+                return
+            }
+            if peek(b, i + 1) != '}' { fail Bad { at: i } }
+            i += 2
+        } else { i += 1 }
+    }
+}
+
+/// `{expression = !r : spec}`; specs nest at most three deep.
+fn field(s: str, b: [u8], mut lx: Lex, q: u8, n: u64, raw: bool, spec: u64) fails { Bad } {
+    let base = lx.brackets.len()
+    if spec > 2 { fail ah.pylex.Bad { at: lx.at } }
+    if base >= MAX_LEVEL { fail Bad { at: lx.at } }
+    lx.brackets.push('{')
+    put(mut lx, .Op, lx.at, lx.at + 1)
+    while true {
+        blanks(b, mut lx)?
+        if lx.at >= b.len() { fail Bad { at: lx.at } }
+        let c = b[lx.at]
+        if c == '\n' || c == '\r' {
+            newline(b, mut lx)
+            continue
+        }
+        if lx.brackets.len() == base + 1 {
+            if c == '!' && peek(b, lx.at + 1) != '=' {
+                put(mut lx, .Op, lx.at, lx.at + 1)
+                continue
+            }
+            if c == ':' {
+                put(mut lx, .Op, lx.at, lx.at + 1)
+                lx.nested += 1
+                if lx.nested > 100 { fail Bad { at: lx.at } }
+                live_text(s, b, mut lx, q, n, raw, spec + 1)?
+                lx.nested -= 1
+                continue
+            }
+        }
+        token(s, b, mut lx)?
+        if lx.brackets.len() == base { return }
+    }
+}

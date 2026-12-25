@@ -1,0 +1,62 @@
+/// The whole way of a proposal, on a made-up project in the temporary folder.
+namespace ah.flow
+
+fn made(name: str, rule: str) -> ah.json.J {
+    let o = ah.json.obj()
+    for f in [("action", "create"), ("name", name.clone()), ("level", "project"), ("reason", "seen twice"), ("evidence", "key password=hunter2hunter2")] { o.set(f.0, ah.json.text(f.1)) }
+    o.set("body", ah.json.text("---\nname: $name\ndescription: Use when testing.\n---\n$rule\n"))
+    o
+}
+
+fn sandbox() -> ah.config.Ctx needs { ah.os.World } fails { ah.os.Exc } {
+    let dir = ah.os.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "autoharness-blood-test-${ah.os.uuid4()?}")
+    ah.os.mkdirs(dir)?
+    ah.config.over(ah.config.Cfg { maturity_project: 0, disable_global: true }, ah.os.join(dir, "project"), ah.os.join(dir, "global"))
+}
+
+fn remove(cx: ah.config.Ctx) needs { ah.os.World } { try { std.sys.Fs.remove_tree(ah.os.parent(cx.project))? } catch { _ => {} } }
+
+test "a proposal lands, counts and is archived" {
+    provide { ah.os.World, ah.os.Posix } {
+        let cx = sandbox()?
+        ah.queue.append(cx, "r", made("dates", "Use ISO dates."))?
+        ah.queue.append(cx, "r", made("../up", "No."))?
+        ah.promoter.drain(mut cx, "r")?
+        assert (ah.store.read_body(cx, "project", "dates")? ?? "").contains("ISO dates")
+        assert ah.sidecar.ours(cx, "project", "dates")?
+        assert !ah.queue.pending(cx, "r")?
+        let evidence = ah.os.list(ah.os.join(cx.project, "skills/dates/references"))?
+        assert evidence.len() == 1
+        assert !ah.os.read_text(ah.os.join(cx.project, "skills/dates/references/${evidence[0]}"))?.contains("hunter2")
+        let line = ah.start.last_run(cx)? ?? ""
+        assert line.starts_with("autoharness last run (r): landed 1, rejected 1 (shape)")
+        assert ah.start.last_run(cx)?.is_none()
+        assert ah.sidecar.bump(cx, "project", "dates", "use")?.show() == "1"
+        // Never used, so it goes; the used one stays.
+        ah.queue.append(cx, "r", made("idle", "Nobody asks."))?
+        ah.promoter.drain(mut cx, "r")?
+        let out = ah.start.run(mut cx, ah.json.J.Null)?
+        assert ah.json.compact(out.member("archived")) == "{\"project\": [\"idle\"]}"
+        assert ah.os.exists(ah.os.join(cx.project, "skills/.archive/idle/SKILL.md")) && ah.store.exists(cx, "project", "dates")?
+        remove(cx)
+    }
+}
+
+test "skills of others are left alone" {
+    provide { ah.os.World, ah.os.Posix } {
+        let cx = sandbox()?
+        let p = ah.os.join(cx.project, "skills/dates/SKILL.md")
+        ah.os.mkdirs(ah.os.parent(p))?
+        ah.os.write_text(p, "mine")?
+        for action in ["create", "update", "delete"] {
+            let it = made("dates", "Use ISO dates.")
+            it.set("action", ah.json.text(action))
+            ah.queue.append(cx, "r", it)?
+        }
+        ah.promoter.drain(mut cx, "r")?
+        let _ = ah.start.run(mut cx, ah.json.J.Null)?
+        assert ah.os.read_text(p)? == "mine"
+        assert ah.os.list(ah.os.parent(p))? == ["SKILL.md"]
+        remove(cx)
+    }
+}
