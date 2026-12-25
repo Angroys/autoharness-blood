@@ -1,0 +1,255 @@
+/// The detached half: hands the finished part of a session (or the whole library) to a child agent,
+/// waits for it, and lands what it proposed.
+namespace ah.spawn
+
+const READ_FIRST: str = "Before modifying or merging a skill, or claiming it is already covered, Read its listed SKILL.md. For an UNREADABLE entry, explain that in the staged reason and do not claim you compared against it."
+
+const FORK_INSTRUCTION: str = "Autoharness reflection pass (forked session: the conversation above is your evidence source).\nCompare-first against the skill index below: prefer patching an existing skill over creating a\nnew one; distill only class-level reusable lessons, never session narratives. When you distill\na new rule or preference, search the managed skill trees for overlapping or contradicting\nstatements and stage updates so the new supersedes the old. Propose every change exclusively\nvia the stage_skill tool — never write files directly. Evidence must quote this session\nverbatim. If nothing is worth keeping, stage nothing.\n"
+
+// --- the skill index ---
+
+fn unsafe_reason(skills: str, name: str, body: str) -> Option<str> needs { ah.os.World } {
+    if !ah.layer.name_ok(name) { return .Some("unsafe skill directory name") }
+    let inside = ah.os.within(ah.os.resolve(body), ah.os.resolve(skills))
+    if ah.os.is_symlink(ah.os.parent(body)) || ah.os.is_symlink(body) { return .Some(if inside { "symlinked skill bodies are not followed" } else { "symlink target is outside the skill store" }) }
+    if inside { .None } else { .Some("SKILL.md resolves outside the skill store") }
+}
+
+fn unreadable_reason(e: ah.os.Exc) -> str {
+    if e.cls == "FileNotFoundError" { return "SKILL.md is missing" }
+    if e.cls == "PermissionError" { return "permission denied" }
+    if e.is_unicode() { return "SKILL.md is not valid UTF-8" }
+    "SKILL.md could not be read"
+}
+
+/// A skill as a JSON row with the path of its body.
+fn path_row(skills: str, l: str, name: str) -> str needs { ah.os.World } {
+    let body = ah.os.join(ah.os.join(skills, name), "SKILL.md")
+    let j = ah.json.obj()
+    j.set("name", ah.json.text(ah.text.collapse(name)))
+    j.set("layer", ah.json.text(l))
+    let reason = unsafe_reason(skills, name, body)
+    let text: str = ""
+    if reason.is_none() {
+        text = try { ah.os.read_text(body)? } catch { e => {
+            reason = .Some(unreadable_reason(e))
+            j.set("status", ah.json.text("UNREADABLE"))
+            j.set("reason", ah.json.text(reason ?? ""))
+            j.set("skill_md", ah.json.text(body))
+            return "- ${ah.json.raw(j)}"
+        } }
+    }
+    if reason is .Some(why) {
+        j.set("status", ah.json.text("UNREADABLE"))
+        j.set("reason", ah.json.text(why))
+        return "- ${ah.json.raw(j)}"
+    }
+    let f = ah.front.fields_or_none(text)
+    let named = f.text("name")
+    let desc = f.text("description")
+    j.set("name", ah.json.text(ah.text.collapse(if named.len() > 0 { named } else { name.clone() })))
+    j.set("description", ah.json.text(ah.text.collapse(if desc.len() > 0 { desc } else { "(no description)" })))
+    j.set("skill_md", ah.json.text(body))
+    "- ${ah.json.raw(j)}"
+}
+
+/// The skills this program may change.
+fn writable_index(cx: ah.config.Ctx) -> str needs { ah.os.World } fails { ah.os.Exc } {
+    let paths = cx.cfg.index_body_paths || cx.cfg.isolation
+    let rows: Vec<str> = []
+    for l in cx.layers() {
+        let dir = ah.layer.skills_dir(cx, l)
+        for n in ah.os.skills_in(dir) {
+            if !ah.layer.name_ok(n) || !ah.sidecar.ours_safe(cx, l, n) { continue }
+            if paths {
+                rows.push(path_row(ah.os.abspath(dir), l, n))
+                continue
+            }
+            let f = ah.front.fields_or_none(ah.os.read_lossy(ah.os.join(ah.os.join(dir, n), "SKILL.md"))?)
+            let named = f.text("name")
+            let desc = f.text("description")
+            rows.push("- ${if named.len() > 0 { named } else { n.clone() }} [$l]: ${if desc.len() > 0 { desc } else { "(no description)" }}")
+        }
+    }
+    if rows.len() == 0 { return "(no live skills yet)" }
+    let all = ah.text.joined(rows, "\n")
+    if paths { "$READ_FIRST\n\n$all" } else { all }
+}
+
+fn full_index(mut cx: ah.config.Ctx, transcript: str) -> str needs { ah.os.World } fails { ah.os.Exc } {
+    let mine = writable_index(cx)?
+    let others = ah.dedupe.index(mut cx, transcript)?
+    if others.len() > 0 { "$mine\n\n$others" } else { mine }
+}
+
+// --- the child ---
+
+fn common_args(cx: ah.config.Ctx, model: Option<str>, mut argv: Vec<str>) needs { ah.os.World } fails { ah.os.Exc } {
+    argv.push("--dangerously-skip-permissions")
+    if model is .Some(m) {
+        argv.push("--model")
+        argv.push(m.clone())
+    }
+    if cx.cfg.isolation { for a in ["--setting-sources", "", "--plugin-dir", plugin_root()?, "--no-session-persistence"] { argv.push(a.clone()) } }
+}
+
+/// `<plugin>/bin/autoharness-blood`
+fn plugin_root() -> str needs { ah.os.World } fails { ah.os.Exc } {
+    let me = try { std.sys.Process.self_path()? } catch { e => fail ah.os.of_io(e, "") }
+    ah.os.parent(ah.os.parent(ah.os.resolve(me)))
+}
+
+fn claude() -> str needs { ah.os.World } { std.sys.which("claude", .AllowScripts) ?? "claude" }
+
+fn agent_argv(cx: ah.config.Ctx, agent: str, model: Option<str>) -> Vec<str> needs { ah.os.World } fails { ah.os.Exc } {
+    let argv: Vec<str> = [claude(), "-p", "--agent", agent.clone()]
+    common_args(cx, model, mut argv)?
+    argv
+}
+
+fn temp_dir() -> str needs { ah.os.World } {
+    for k in ["TMPDIR", "TEMP", "TMP"] {
+        let d = std.sys.Env.var(k) ?? continue
+        if d.len() > 0 && ah.os.is_dir(d) { return ah.os.abspath(d) }
+    }
+    for d in ["/tmp", "/var/tmp", "/usr/tmp"] { if ah.os.is_dir(d) { return d.clone() } }
+    ah.os.cwd()
+}
+
+/// A folder outside the project, so an isolated child reads no project instructions.
+fn isolated_dir(cx: ah.config.Ctx) -> str needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let project = ah.os.parent(ah.os.resolve(cx.project))
+    let key = ah.layer.state_key(cx.project)
+    for c in [ah.layer.state_dir(cx, ah.config.PROJECT)?, ah.os.join(temp_dir(), "autoharness-child/$key"), ah.os.join(ah.os.home(), ".cache/autoharness-child/$key")] {
+        let d = ah.os.resolve(c)
+        if ah.os.within(d, project) { continue }
+        if !ah.os.is_dir(d) {
+            ah.os.mkdirs(d)?
+            ah.os.chmod(d, 0o700)?
+        }
+        return d
+    }
+    fail ah.os.Exc { cls: "OSError", msg: "no isolated child working directory outside $project", errno: std.os.EINVAL }
+}
+
+/// What is kept of a child that failed: bounded and redacted.
+fn failure(mut cx: ah.config.Ctx, code: ah.json.J, stderr: str, argv0: str) -> ah.json.J {
+    let text = ah.text.strip(cx.rules.redact(stderr))
+    let n = ah.text.length(text)
+    let o = ah.json.obj()
+    o.set("argv0", ah.json.text(cx.rules.redact(argv0)))
+    o.set("returncode", code.clone())
+    o.set("stderr_tail", ah.json.text(if n > 2000 { text[ah.text.head(text, n - 2000).len()..].clone() } else { text }))
+    o
+}
+
+fn record_failure(cx: ah.config.Ctx, run: str, what: ah.json.J) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let p = ah.os.join(ah.layer.state_dir(cx, ah.config.PROJECT)?, "runs/$run.json")
+    let o = ah.json.obj()
+    if ah.os.exists(p) { o = ah.os.read_json(p)? } else { o.set("run_id", ah.json.text(run)) }
+    if !o.is_obj() { fail ah.os.error("TypeError", "'${o.type_name()}' object does not support item assignment") }
+    o.set("spawn_error", what.clone())
+    ah.os.write_text(p, ah.json.pretty(o))?
+}
+
+/// Runs the child on `input`, then lands what it staged. The live lock tells every other session to
+/// leave this queue alone until that is done.
+fn launch(mut cx: ah.config.Ctx, argv: Vec<str>, input: str, run: str, stay: bool) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let env = ah.os.environ([(ah.config.CHILD_ENV, "1"), (ah.config.RUN_ID_ENV, run.clone()), (ah.config.PROJECT_ROOT_ENV, cx.project.clone())])
+    let lk = ah.os.lock(ah.queue.live_lock(cx, run)?)?
+    defer ah.os.unlock(move lk)
+    let dir: str = if stay || !cx.cfg.isolation { "" } else { isolated_dir(cx)? }
+    let child = try { ah.os.run(argv, env, dir, input, true, 0)? } catch { e => {
+        if e.is_os() { record_failure(cx, run, failure(mut cx, ah.json.J.Null, e.show(), argv[0]))? }
+        fail e
+    } }
+    let what = ah.json.J.Null
+    if child.code != 0 {
+        what = failure(mut cx, ah.json.J.Int(child.code), child.stderr, argv[0])
+        ah.os.complain("reflector child ${what.member("argv0").show()} exited ${child.code}: ${what.member("stderr_tail").show()}")
+    }
+    ah.promoter.drain(mut cx, run)?
+    if child.code != 0 { record_failure(cx, run, what)? }
+}
+
+fn reflect(mut cx: ah.config.Ctx, transcript: str, session: str, run: str) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let offset = ah.store.session_offset(cx, session)?
+    let w = ah.capture.window(mut cx.rules, transcript, offset)?
+    let before = ah.capture.digest(mut cx.rules, transcript, offset, cx.cfg.digest_exchanges)?
+    let fork = cx.cfg.carrier == "fork" && session.len() > 0
+    let index = full_index(mut cx, transcript)?
+    let tail = "\n\n# Authoring + format spec (write to satisfy this)\n\n${ah.rules.FORMAT_SPEC}\n"
+    if fork {
+        let argv: Vec<str> = [claude(), "-p", "--resume", session.clone(), "--fork-session"]
+        common_args(cx, cx.cfg.reflector_model, mut argv)?
+        launch(mut cx, argv, "$FORK_INSTRUCTION\n# Existing skills (compare-first: dedupe / patch / where)\n\n$index$tail", run, true)?
+    } else {
+        let head: str = if before.len() > 0 { "# Prior context digest (older exchanges, tool outputs omitted — background only, never an evidence source)\n\n$before\n\n" } else { "" }
+        let argv = agent_argv(cx, ah.config.REFLECTOR, cx.cfg.reflector_model)?
+        launch(mut cx, argv, "$head# Episode window (redacted)\n\n${w.text}\n\n# Existing skills (compare-first: dedupe / patch / where)\n\n$index$tail", run, false)?
+    }
+    ah.store.write_offset(cx, session, w.end)?
+}
+
+// --- the curator ---
+
+fn add(mut w: tar.Writer, p: str, inner: str, mut out: Vec<u8>) needs { ah.os.World } fails { ah.os.Exc } {
+    let st = ah.os.lstat(p) ?? return
+    let data = std.bytes.Bytes.new()
+    let h = match st.kind {
+        .Dir => tar.Header.dir("$inner/"),
+        .File => {
+            data = ah.os.read_bytes(p)?
+            tar.Header.file(inner, data.len())
+        },
+        .Symlink => tar.Header.symlink(inner, try { std.sys.Fs.read_link(p)? } catch { e => fail ah.os.of_io(e, p) }),
+        _ => return,
+    }
+    h.mode = (st.mode & 0o7777).to_u32()
+    h.mtime = st.modified.ns / 1_000_000_000
+    try { w.write_entry(h, data.view_of(), mut out)? } catch { _ => fail ah.os.error("TarError", "cannot archive $p") }
+    if st.kind == .Dir { for n in ah.os.list(p)? { add(mut w, ah.os.join(p, n), "$inner/$n", mut out)? } }
+}
+
+/// A copy of every library before a curator run, the last few of each kept: undoing a bad run is
+/// unpacking one.
+fn snapshot(cx: ah.config.Ctx, run: str) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let dir = ah.os.join(ah.layer.state_dir(cx, ah.config.PROJECT)?, "snapshots")
+    ah.os.mkdirs(dir)?
+    for l in cx.layers() {
+        let skills = ah.layer.skills_dir(cx, l)
+        if !ah.os.exists(skills) { continue }
+        let out: Vec<u8> = []
+        let w = tar.Writer.with_options(tar.Options.raw())
+        add(mut w, skills, "skills", mut out)?
+        try { (move w).finish(mut out)? } catch { _ => fail ah.os.error("TarError", "cannot finish the archive") }
+        let to = ah.os.join(dir, "$run-$l.tar.gz")
+        try { ah.os.unlink(to)? } catch { e => if e.errno != std.os.ENOENT { fail e } }
+        ah.os.append_raw(to, std.compress.gzip.compress(out))?
+        let kept: Vec<(i64, str)> = []
+        for n in ah.os.with_suffix(dir, "-$l.tar.gz") { kept.push((ah.os.stat(ah.os.join(dir, n))?.modified.ns, n.clone())) }
+        kept.sort_by { a, b => a.0.cmp(b.0) }
+        for i in 0..kept.len() { if (kept.len() - i).to_i64() > cx.cfg.snapshot_keep { ah.os.unlink(ah.os.join(dir, kept[i].1))? } }
+    }
+}
+
+fn curate(mut cx: ah.config.Ctx, run: str) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    try { snapshot(cx, run)? } catch { e => if !e.is_os() { ah.os.complain("unexpected snapshot error; curator running without safety net: ${e.show()}") } }
+    let index = writable_index(cx)?
+    let argv = agent_argv(cx, ah.config.CURATOR, cx.cfg.curator_model)?
+    launch(mut cx, argv, "# Agent-authored skills (consolidate: merge narrow siblings into class-level umbrellas)\n\n$index\n\n# Authoring + format spec (merged skills must satisfy this)\n\n${ah.rules.FORMAT_SPEC}\n", run, false)?
+}
+
+/// `<transcript> <session> <run> <project root> <global root>` or `--curate <run> <project root> <global root>`
+pub fn run(args: [str]) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let curator = args.len() > 0 && args[0] == "--curate"
+    let want: u64 = if curator { 4 } else { 5 }
+    let named: u64 = if curator { 3 } else { 5 }
+    if args.len() < want { fail ah.os.value("not enough values to unpack (expected $named, got ${args.len() + named - want})") }
+    if args.len() > want { fail ah.os.value("too many values to unpack (expected $named, got ${args.len() + named - want})") }
+    let cx = ah.config.over(ah.config.load(), ah.os.norm(args[want - 2]), ah.os.norm(args[want - 1]))
+    let run = args[want - 3].clone()
+    let owner = ah.owners.track(cx, run)?
+    if curator { curate(mut cx, run)? } else { reflect(mut cx, args[0], args[1], run)? }
+    ah.owners.complete(owner, run)?
+}

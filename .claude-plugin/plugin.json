@@ -1,0 +1,14 @@
+{
+  "name": "autoharness",
+  "version": "0.1.0",
+  "description": "Independent Blood port of autoharness, not made or endorsed by the original project: learns skills from real runs and keeps the ones that get used.",
+  "license": "MIT",
+  "mcpServers": {
+    "stage_skill": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/autoharness-blood",
+      "args": [
+        "stage_skill"
+      ]
+    }
+  }
+}

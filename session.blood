@@ -1,0 +1,240 @@
+/// The host's hooks. One JSON event comes in on stdin; every event the host sends goes through
+/// `dispatch`, and no failure here may reach the host's session.
+namespace ah.session
+
+/// What an event came to: `error`, `deny`, or a result to report.
+struct Verdict { handled: str = "", result: ah.json.J, error: str = "", deny: str = "" }
+
+fn done(name: str, move result: ah.json.J) -> Verdict { Verdict { handled: name.clone(), result } }
+fn denied(reason: str) -> Verdict { Verdict { result: ah.json.J.Null, deny: reason.clone() } }
+
+fn not_counted(reason: str) -> ah.json.J {
+    let o = ah.json.obj()
+    o.set("counted", ah.json.J.Bool(false))
+    o.set("reason", ah.json.text(reason))
+    o
+}
+
+fn quiet(reason: str) -> ah.json.J {
+    let o = ah.json.obj()
+    o.set("triggered", ah.json.J.Bool(false))
+    o.set("reason", ah.json.text(reason))
+    o
+}
+
+/// `{"triggered": ..., "session_id": ...}`
+fn judged(yes: bool, id: str) -> ah.json.J {
+    let o = ah.json.obj()
+    o.set("triggered", ah.json.J.Bool(yes))
+    o.set("session_id", ah.json.text(id))
+    o
+}
+
+/// The session's id, or why there is none to count by.
+fn session_id(event: ah.json.J) -> std.Result<str, str> {
+    if !event.truthy_at("session_id") { return .Err("no_session") }
+    match event.str_of("session_id") { .Some(s) => if ah.layer.safe_id(s) { .Ok(s) } else { .Err("bad_session") }, .None => .Err("bad_session") }
+}
+
+/// A turn ended: whether enough tool calls piled up for a reflection.
+fn on_stop(cx: ah.config.Ctx, event: ah.json.J) -> ah.json.J needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let id = match session_id(event) { .Ok(s) => s.clone(), .Err(why) => return quiet(why) }
+    let count = ah.store.session_count(cx, id)?
+    let n = cx.cfg.reflect_every
+    let o = judged(count >= n, id)
+    if count >= n {
+        ah.store.reset_session(cx, id)?
+        o.set("window_n", ah.json.J.Int(n))
+        o.set("count", ah.json.J.Int(count))
+    } else {
+        o.set("count", ah.json.J.Int(count))
+        o.set("n", ah.json.J.Int(n))
+    }
+    o
+}
+
+/// The session is over: its rest is reflected on unless it is too small.
+fn on_end(cx: ah.config.Ctx, event: ah.json.J) -> ah.json.J needs { ah.os.World } fails { ah.os.Exc } {
+    if cx.cfg.child { return quiet("recursion_guard") }
+    let id = match session_id(event) { .Ok(s) => s.clone(), .Err(why) => return quiet(why) }
+    let count = ah.store.session_count(cx, id)?
+    ah.store.clear_session(cx, id)?
+    if count >= cx.cfg.min_flush {
+        let o = judged(true, id)
+        o.set("window_n", ah.json.J.Int(count))
+        o.set("count", ah.json.J.Int(count))
+        return o
+    }
+    if count > 0 {
+        let o = quiet("below_min_flush")
+        o.set("session_id", ah.json.text(id))
+        o.set("count", ah.json.J.Int(count))
+        o.set("minimum", ah.json.J.Int(cx.cfg.min_flush))
+        return o
+    }
+    let o = judged(false, id)
+    o.set("count", ah.json.J.Int(0))
+    o
+}
+
+// --- usage ---
+
+fn skill_name(event: ah.json.J) -> Option<str> {
+    for src in [event.clone(), event.member("tool_input")] {
+        for key in ["skill_name", "skill", "name"] { if src.str_of(key) is .Some(s) && !ah.text.blank(s) { return .Some(s) } }
+    }
+    .None
+}
+
+/// The managed directory a read goes into: layer and name.
+fn read_target(cx: ah.config.Ctx, event: ah.json.J) -> Option<(str, str)> needs { ah.os.World } fails { ah.os.Exc } {
+    let nested = event.member("tool_input")
+    let p = (if nested.truthy_at("file_path") { nested.str_of("file_path") } else { event.str_of("file_path") }) ?? return .None
+    if ah.text.blank(p) || p.contains("\0") { return .None }
+    if !p.starts_with("/") && event.truthy_at("cwd") {
+        let dir = event.str_of("cwd") ?? fail ah.os.error("TypeError", "argument should be a str or an os.PathLike object where __fspath__ returns a str, not '${event.member("cwd").type_name()}'")
+        p = ah.os.join(dir, p)
+    }
+    let real = ah.os.resolve(ah.os.absolute(p))
+    for l in cx.layers() {
+        let rel = ah.os.relative(real, ah.os.resolve(ah.layer.skills_dir(cx, l))) ?? continue
+        let parts = ah.os.parts(rel)
+        if parts.len() > 1 && parts[0] != ".archive" { return .Some((l.clone(), parts[0].clone())) }
+    }
+    .None
+}
+
+/// Counts one use or view, of our own skills only.
+fn count(cx: ah.config.Ctx, name: str, kind: str, at: Option<str>) -> ah.json.J needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let l = try {
+        ah.layer.check_name(name)?
+        if at.is_some() { at.clone() } else { ah.store.find(cx, name)? }
+    } catch { e => if e.is_value() { return not_counted("bad_or_ambiguous") } else { fail e } }
+    let lyr = l ?? return not_counted("not_managed")
+    let n = try {
+        if !ah.sidecar.ours(cx, lyr, name)? { return not_counted("not_agent_created") }
+        ah.sidecar.bump(cx, lyr, name, kind)?
+    } catch { e => if ah.sidecar.unreadable(e) { return not_counted("sidecar_unavailable") } else { fail e } }
+    let o = ah.json.obj()
+    o.set("counted", ah.json.J.Bool(true))
+    o.set("kind", ah.json.text(kind))
+    o.set("level", ah.json.text(lyr))
+    o.set("name", ah.json.text(name))
+    o.set("count", n)
+    o
+}
+
+fn on_tool(cx: ah.config.Ctx, event: ah.json.J) -> Verdict needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let tool = event.str_of("tool_name") ?? ""
+    let child = cx.cfg.child
+    if child && !ah.text.contains(["Read", "Grep", "Glob", "mcp__plugin_autoharness_stage_skill__stage_skill"], tool) { return denied("autoharness child may only read and stage intents") }
+    let agent = event.str_of("agent_type") ?? ""
+    let ours = agent == ah.config.REFLECTOR || agent == ah.config.CURATOR
+    if ours && ah.text.contains(["Write", "Edit", "MultiEdit", "NotebookEdit"], tool) { return denied("reflector may only stage intents, not write files") }
+    // Every tool call of a main session moves its counter.
+    if !child && !ours && event.str_of("session_id") is .Some(id) && ah.layer.safe_id(id) { ah.store.bump_session(cx, id)? }
+    if tool == "Skill" {
+        if ours { return done("PreToolUse", not_counted("recursion_guard")) }
+        let name = skill_name(event) ?? return done("PreToolUse", not_counted("no_skill"))
+        return done("PreToolUse", count(cx, name, "use", .None)?)
+    }
+    if tool == "Read" {
+        if child || ours { return done("PreToolUse", not_counted("reflector_read")) }
+        let t = read_target(cx, event)? ?? return done("PreToolUse", not_counted("no_skill"))
+        return done("PreToolUse", count(cx, t.1, "view", .Some(t.0.clone()))?)
+    }
+    Verdict { result: ah.json.J.Null }
+}
+
+// --- launches ---
+
+/// A session id as it may stand in a file name.
+fn slug(event: ah.json.J) -> str fails { ah.os.Exc } {
+    let raw: str = if event.truthy_at("session_id") { event.member("session_id").show() } else { "" }
+    let b: [u8] = raw
+    let kept = std.bytes.Bytes.with_capacity(b.len())
+    for c in b { if std.text.is_ascii_alnum(c) || c == '_' || c == '-' { kept.push_byte(c) } }
+    if kept.len() > 0 { return kept.into_str_lossy() }
+    if raw.len() == 0 { return "run" }
+    ah.os.encodable(raw)?
+    ah.text.sha256(raw)[0..8].clone()
+}
+
+/// Starts a reflection beside the session; the failure to do so, if any.
+fn reflect(cx: ah.config.Ctx, event: ah.json.J, result: ah.json.J) -> str needs { ah.os.World } fails { ah.os.Exc } {
+    if !event.truthy_at("transcript_path") { return "" }
+    let run = "${slug(result)?}-${result.member("count").show()}-${ah.os.uuid4()?}"
+    try {
+        ah.os.detach(["spawn", event.member("transcript_path").show(), result.str_of("session_id") ?? "", run, cx.project.clone(), cx.global.clone()])?
+        ""
+    } catch { e => if e.is_os() { "detached_launch failed: ${e.show()}" } else { fail e } }
+}
+
+fn on_turn(mut cx: ah.config.Ctx, event: ah.json.J) -> Verdict needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    if cx.cfg.child { return done("Stop", quiet("recursion_guard")) }
+    if !cx.cfg.disable_global { let _ = ah.store.bump_request(cx, ah.config.GLOBAL)? }
+    let turns = ah.store.bump_request(cx, ah.config.PROJECT)?
+    // What the session itself proposed. A failure leaves the queue for the next turn.
+    let trouble: str = ""
+    try { ah.promoter.drain(mut cx, ah.config.INTERACTIVE)? } catch { e => { trouble = e.show() } }
+    let v = done("Stop", on_stop(cx, event)?)
+    if trouble.len() > 0 { v.result.set("drain_error", ah.json.text(trouble)) }
+    if v.result.truthy_at("triggered") { v.error = reflect(cx, event, v.result)? }
+    let every = cx.cfg.consolidate_every
+    if every > 0 && turns % every == 0 { ah.os.detach(["spawn", "--curate", "${slug(event)?}-c$turns", cx.project.clone(), cx.global.clone()])? }
+    v
+}
+
+fn route(mut cx: ah.config.Ctx, event: ah.json.J) -> Verdict needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let name = event.str_of("hook_event_name") ?? ""
+    if name == "SessionStart" { return done(name, ah.start.run(mut cx, event.member("cwd"))?) }
+    if name == "Stop" { return on_turn(mut cx, event)? }
+    if name == "SessionEnd" {
+        let v = done(name, on_end(cx, event)?)
+        if v.result.truthy_at("triggered") { v.error = reflect(cx, event, v.result)? }
+        return v
+    }
+    if name == "PreToolUse" { return on_tool(cx, event)? }
+    Verdict { result: ah.json.J.Null }
+}
+
+fn hook_output(name: str, fields: [(str, str)]) -> str {
+    let h = ah.json.obj()
+    h.set("hookEventName", ah.json.text(name))
+    for f in fields { h.set(f.0, ah.json.text(f.1)) }
+    let o = ah.json.obj()
+    o.set("hookSpecificOutput", h)
+    "${ah.json.compact(o)}\n"
+}
+
+fn emit(v: Verdict) needs { ah.os.World } fails { ah.os.Exc } {
+    if v.error.len() > 0 {
+        let o = ah.json.obj()
+        o.set("error", ah.json.text(v.error))
+        ah.os.complain(ah.json.compact(o))
+    }
+    if v.deny.len() > 0 {
+        ah.os.print(hook_output("PreToolUse", [("permissionDecision", "deny"), ("permissionDecisionReason", v.deny.clone())]))?
+        return
+    }
+    if v.handled == "SessionStart" && v.result.truthy_at("context") {
+        ah.os.print(hook_output("SessionStart", [("additionalContext", v.result.str_of("context") ?? "")]))?
+        return
+    }
+    if v.handled.len() > 0 {
+        let o = ah.json.obj()
+        o.set("handled", ah.json.text(v.handled))
+        o.set("result", v.result.clone())
+        ah.os.complain(ah.json.compact(o))
+    }
+}
+
+pub fn dispatch() needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let cfg = ah.config.load()
+    let input = try { std.sys.Stdio.read_all_bytes(1 << 30)? } catch { e => fail ah.os.of_io(e, "") }
+    // Not JSON, or no object: nothing to do, and no reason to stop the host.
+    let event = try { ah.json.parse(ah.text.newlines(input.into_str_lossy()))? } catch { _ => return }
+    if !event.is_obj() { return }
+    let cx = ah.config.rooted(cfg)?
+    emit(try { route(mut cx, event)? } catch { e => Verdict { result: ah.json.J.Null, error: e.show() } })?
+}

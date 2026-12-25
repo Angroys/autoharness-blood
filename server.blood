@@ -1,0 +1,214 @@
+/// The MCP server behind the `stage_skill` tool, JSON-RPC over stdio: the only way a model proposes a
+/// change. It checks and queues; it never touches a skill.
+namespace ah.server
+
+const NAME: str = "stage_skill"
+const ACTIONS: [str; 6] = ["create", "update", "patch", "remove_file", "delete", "suggest"]
+const ACTIONS_REPR: str = "('create', 'update', 'patch', 'remove_file', 'delete', 'suggest')"
+
+const TOOL: str = r#"{"name": "stage_skill", "description": "the reflector's sole write surface: emit-intent, only appends to the per-run intent queue, never touches the skill tree", "inputSchema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["create", "update", "patch", "remove_file", "delete", "suggest"], "description": "create=new (with level) / update=replace whole file / patch=small edit (delta) / remove_file=drop one subfile / delete=remove the whole skill / suggest=record a proposed change for a read-only owner"}, "name": {"type": "string", "description": "skill symbol name; for suggest, the exact read-only owner label"}, "level": {"type": "string", "enum": ["global", "project"], "description": "create only; defaults to project, global has a high bar"}, "body": {"type": "string", "description": "create/update: full SKILL.md text"}, "old_string": {"type": "string", "description": "patch: text to replace (must match the live copy uniquely)"}, "new_string": {"type": "string", "description": "patch: replacement text"}, "reason": {"type": "string", "description": "LED: why the change (required)"}, "evidence": {"type": "string", "description": "LED: triggering evidence slice (required)"}, "files": {"type": "object", "additionalProperties": {"type": "string"}, "description": "create/update only: subfiles as relative path -> content, under scripts/|templates/|assets/|references/; each must be referenced by its relative path in the SKILL.md body"}, "path": {"type": "string", "description": "remove_file only: relative path of the subfile to remove; the live SKILL.md must no longer reference it (patch the pointer out first)"}, "absorbed_into": {"type": "string", "description": "delete only: the umbrella skill that absorbed this one's content (empty/omitted = pure retirement). The promoter verifies the umbrella actually exists — a hallucinated name rejects the whole intent"}}, "required": ["action", "name", "reason", "evidence"]}}"#
+
+/// The roots are looked up when the first proposal is queued: finding them can take a `git` call.
+struct Server { cx: ah.config.Ctx, rooted: bool, run: str }
+
+fn filled(p: ah.json.J, key: str) -> bool { match p.str_of(key) { .Some(s) => !ah.text.blank(s), .None => false } }
+
+/// "Merged into X" in prose only would pass for a plain retirement.
+fn claims_a_fold(reason: str) -> bool {
+    let w = ah.re.Work.new()
+    ah.re.compile(r"\b(?:absorbed|folded|merged|consolidated)\s+(?:into|to|by)\b|合并到|并入|吸收到", true).found(reason, mut w)
+}
+
+fn schema_errors(cfg: ah.config.Cfg, p: ah.json.J) -> Vec<ah.validate.Finding> {
+    let out: Vec<ah.validate.Finding> = []
+    let action = p.str_of("action") ?? ""
+    if !ah.text.contains(ACTIONS, action) { return [ah.validate.finding("schema", "action must be one of $ACTIONS_REPR, got ${p.repr_at("action")}")] }
+    if !filled(p, "name") { out.push(ah.validate.finding("schema", "name required (non-empty)")) } else if action != "suggest" {
+        let name = p.str_of("name") ?? ""
+        try { if action == "create" { ah.layer.check_new_name(name)? } else { ah.layer.check_name(name)? } } catch { e => out.push(ah.validate.finding("schema", e.msg)) }
+    }
+    if !filled(p, "reason") || !filled(p, "evidence") { out.push(ah.validate.finding("schema", "LED reason+evidence required")) }
+    let mistyped = false
+    for key in ["body", "old_string", "new_string", "path", "level", "absorbed_into"] {
+        if p.has(key) && p.str_of(key).is_none() {
+            out.push(ah.validate.finding("schema", "$key must be a string"))
+            mistyped = true
+        }
+    }
+    if mistyped { return out }
+
+    let body = p.has("body")
+    let delta = p.has("old_string") || p.has("new_string")
+    let files = p.has("files")
+    if action != "remove_file" && p.has("path") { out.push(ah.validate.finding("schema", "$action takes no path (path is remove_file only)")) }
+    if action != "delete" && p.has("absorbed_into") { out.push(ah.validate.finding("schema", "$action takes no absorbed_into (delete only)")) }
+    if action == "delete" && !p.truthy_at("absorbed_into") && claims_a_fold(p.str_of("reason") ?? "") { out.push(ah.validate.finding("schema", "reason says this skill was folded into another: name it in absorbed_into")) }
+    if action == "create" || action == "update" {
+        if !body { out.push(ah.validate.finding("schema", "$action requires body")) }
+        if delta { out.push(ah.validate.finding("schema", "$action takes body, not old_string/new_string")) }
+        if files && !p.member("files").is_obj() { out.push(ah.validate.finding("schema", "files must be an object of relative path -> content")) }
+        if action == "create" {
+            let level = if p.has_key("level") { p.str_of("level") ?? "" } else { ah.config.PROJECT }
+            if level != ah.config.GLOBAL && level != ah.config.PROJECT { out.push(ah.validate.finding("schema", "level must be one of ${ah.layer.LAYERS_REPR}, got ${p.repr_at("level")}")) } else if level == ah.config.GLOBAL && cfg.disable_global { out.push(ah.validate.finding("routing", "global layer is disabled by AUTOHARNESS_DISABLE_GLOBAL")) }
+        }
+    } else if action == "patch" {
+        if body { out.push(ah.validate.finding("schema", "patch takes old_string/new_string, not body")) }
+        if !p.has("old_string") || !p.has("new_string") { out.push(ah.validate.finding("schema", "patch requires both old_string and new_string")) }
+        if files { out.push(ah.validate.finding("schema", "patch takes no files (use update to change subfiles)")) }
+    } else if action == "remove_file" {
+        if !filled(p, "path") { out.push(ah.validate.finding("schema", "remove_file requires path")) }
+        if body || delta || files { out.push(ah.validate.finding("schema", "remove_file takes only path, no body/delta/files")) }
+    } else if action == "delete" {
+        if body || delta { out.push(ah.validate.finding("schema", "delete takes no body/delta")) }
+        if files { out.push(ah.validate.finding("schema", "delete takes no files")) }
+    } else {
+        if body || delta || files { out.push(ah.validate.finding("schema", "suggest takes no body/delta/files")) }
+        if p.has("level") { out.push(ah.validate.finding("schema", "suggest takes no level")) }
+    }
+    out
+}
+
+/// What the model can still mend while it runs; the promoter checks everything again.
+fn content_errors(mut cx: ah.config.Ctx, p: ah.json.J) -> Vec<ah.validate.Finding> needs { ah.os.World } fails { ah.os.Exc } {
+    let out: Vec<ah.validate.Finding> = []
+    let action = p.str_of("action") ?? ""
+    if action == "suggest" { return out }
+    if action == "remove_file" {
+        ah.validate.remove_path(p.member("path"), mut out)
+        return out
+    }
+    ah.validate.names(cx.cfg, action, p.member("name"), p.member("body"), mut out)
+    let body = p.str_of("body") ?? return out
+    ah.os.encodable(body)?
+    if body.len() > ah.config.MAX_BODY_BYTES { out.push(ah.validate.finding("size", "body exceeds ${ah.config.MAX_BODY_BYTES} bytes")) }
+    ah.validate.carried(p.member("files"), .None, action == "create", mut out)?
+    ah.validate.structure(mut cx, body, .None, p.member("files"), "", mut out)?
+    if action == "create" || action == "update" {
+        if ah.front.body_lines(body) == 0 { out.push(ah.validate.finding("completeness", "skill body is empty after frontmatter")) }
+        let desc = ah.front.fields_or_none(body).text("description")
+        if desc.len() > 0 { ah.validate.description(cx.cfg, desc, mut out) }
+    }
+    out
+}
+
+fn intent(p: ah.json.J) -> ah.json.J {
+    let action = p.str_of("action") ?? ""
+    let o = ah.json.obj()
+    for key in ["action", "name", "reason", "evidence"] { o.set(key, p.member(key)) }
+    if action == "create" { o.set("level", if p.has_key("level") { p.member("level") } else { ah.json.text(ah.config.PROJECT) }) }
+    if action == "create" || action == "update" {
+        o.set("body", p.member("body"))
+        if p.truthy_at("files") { o.set("files", p.member("files")) }
+    }
+    if action == "patch" { for key in ["old_string", "new_string"] { o.set(key, p.member(key)) } }
+    if action == "remove_file" { o.set("path", p.member("path")) }
+    if action == "delete" && p.truthy_at("absorbed_into") { o.set("absorbed_into", p.member("absorbed_into")) }
+    o
+}
+
+fn outcome(errors: Vec<ah.validate.Finding>, move staged: ah.json.J) -> ah.json.J {
+    let rows: Vec<ah.json.J> = []
+    for e in errors { rows.push(ah.json.J.Arr([ah.json.text(e.family), ah.json.text(e.detail)])) }
+    let o = ah.json.obj()
+    o.set("ok", ah.json.J.Bool(errors.len() == 0))
+    o.set("errors", ah.json.J.Arr(rows))
+    o.set("intent", staged)
+    o
+}
+
+fn stage(mut s: Server, p: ah.json.J) -> ah.json.J needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let errors = schema_errors(s.cx.cfg, p)
+    if errors.len() == 0 { errors = content_errors(mut s.cx, p)? }
+    if errors.len() > 0 { return outcome(errors, ah.json.J.Null) }
+    let it = intent(p)
+    if !s.rooted {
+        s.cx.project = ah.layer.default_root(ah.config.PROJECT)?
+        s.rooted = true
+    }
+    try { ah.queue.append(s.cx, s.run, it)? } catch { e => {
+        if e.is_value() { return outcome([ah.validate.finding("queue", e.msg)], ah.json.J.Null) }
+        if e.is_os() { return outcome([ah.validate.finding("queue", "unable to persist intent")], ah.json.J.Null) }
+        fail e
+    } }
+    outcome([], it)
+}
+
+fn reply(id: ah.json.J, key: str, move value: ah.json.J) -> ah.json.J {
+    let o = ah.json.obj()
+    o.set("jsonrpc", ah.json.text("2.0"))
+    o.set("id", id.clone())
+    o.set(key, value)
+    o
+}
+
+fn refuse(id: ah.json.J, code: i64, message: str) -> ah.json.J {
+    let e = ah.json.obj()
+    e.set("code", ah.json.J.Int(code))
+    e.set("message", ah.json.text(message))
+    reply(id, "error", e)
+}
+
+fn fixed(s: str) -> ah.json.J fails { ah.os.Exc } { ah.os.parse_json(s)? }
+
+fn call(mut s: Server, id: ah.json.J, request: ah.json.J) -> ah.json.J needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let params = if request.has_key("params") { request.member("params") } else { ah.json.obj() }
+    if !params.is_obj() { return refuse(id, -32602, "invalid params: expected an object") }
+    let args = if params.has_key("arguments") { params.member("arguments") } else { ah.json.obj() }
+    if !args.is_obj() { return refuse(id, -32602, "arguments must be an object") }
+    if (params.str_of("name") ?? "") != NAME { return refuse(id, -32602, "unknown tool: ${params.member("name").show()}") }
+    let out = stage(mut s, args)?
+    let part = ah.json.obj()
+    part.set("type", ah.json.text("text"))
+    part.set("text", ah.json.text(ah.json.raw(out)))
+    let r = ah.json.obj()
+    r.set("content", ah.json.J.Arr([part]))
+    r.set("isError", ah.json.J.Bool(!out.truthy_at("ok")))
+    reply(id, "result", r)
+}
+
+/// `None` for a notification, which gets no answer.
+fn handle(mut s: Server, request: ah.json.J) -> Option<ah.json.J> needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let id = request.member("id")
+    let method = request.str_of("method") ?? ""
+    if method == "initialize" { return .Some(reply(id, "result", fixed(r#"{"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "stage_skill", "version": "0.2.0"}}"#)?)) }
+    if method == "tools/list" { return .Some(reply(id, "result", fixed("{\"tools\": [$TOOL]}")?)) }
+    if method == "tools/call" { return .Some(call(mut s, id, request)?) }
+    if id.is_null() { return .None }
+    .Some(refuse(id, -32601, "method not found: ${request.member("method").show()}"))
+}
+
+fn answer(mut s: Server, line: str) -> Option<ah.json.J> needs { ah.os.World, ah.os.Posix } {
+    if ah.text.blank(line) { return .None }
+    let request = try { ah.json.parse(ah.text.strip(line))? } catch { _ => return .Some(refuse(ah.json.J.Null, -32700, "parse error")) }
+    if !request.is_obj() { return .Some(refuse(ah.json.J.Null, -32600, "invalid request")) }
+    try { handle(mut s, request)? } catch { _ => {
+        let id = request.member("id")
+        if id.is_null() { .None } else { .Some(refuse(id, -32603, "internal error")) }
+    } }
+}
+
+pub fn serve() needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let run = std.sys.Env.var(ah.config.RUN_ID_ENV) ?? ""
+    let s = Server { cx: ah.config.over(ah.config.load(), "", ""), rooted: false, run: if run.len() > 0 { run } else { ah.config.INTERACTIVE } }
+    let held = std.bytes.Bytes.new()
+    let from: u64 = 0
+    let open = true
+    while open {
+        let n = try { std.sys.Stdio.read_in(mut held)? } catch { e => fail ah.os.of_io(e, "") }
+        open = n > 0
+        while from < held.len() {
+            let b = held.view_of()
+            let e = from
+            while e < b.len() && b[e] != '\n' && b[e] != '\r' { e += 1 }
+            // A `\r` at the end may be half of a line end.
+            if open && (e == b.len() || (b[e] == '\r' && e + 1 == b.len())) { break }
+            let line = std.text.from_utf8_lossy(b[from..e])
+            from = e + (if e + 1 < b.len() && b[e] == '\r' && b[e + 1] == '\n' { 2 } else { 1 })
+            if answer(mut s, line) is .Some(r) { ah.os.print("${ah.json.compact(r)}\n")? }
+        }
+        if from >= held.len() {
+            held.clear()
+            from = 0
+        }
+    }
+}

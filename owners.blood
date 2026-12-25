@@ -1,0 +1,72 @@
+/// Which detached run owns which queue, and the pick-up of queues whose writers all died.
+namespace ah.owners
+
+/// Notes this process as the run's owner before any child can stage. Only a detached group leader
+/// counts; `None` otherwise.
+pub fn track(cx: ah.config.Ctx, run: str) -> Option<str> needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    if run == ah.config.INTERACTIVE { return .None }
+    let pid = std.sys.Process.pid().to_i64()
+    if ah.os.Posix.getpgrp().to_i64() != pid { return .None }
+    let p = ah.queue.owner_path(cx, run)?
+    let lk = ah.os.lock(ah.queue.owner_lock(p))?
+    defer ah.os.unlock(move lk)
+    let o = ah.json.obj()
+    o.set("version", ah.json.J.Int(1))
+    o.set("status", ah.json.text("active"))
+    o.set("process_groups", ah.json.J.Arr([ah.json.J.Int(pid)]))
+    ah.queue.write_owner(p, o)?
+    .Some(p)
+}
+
+/// Marks the run done, unless its queue still holds something.
+pub fn complete(owner: Option<str>, run: str) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let p = owner ?? return
+    let lk = ah.os.lock(ah.queue.owner_lock(p))?
+    defer ah.os.unlock(move lk)
+    let o = ah.os.read_json(p)?
+    // As in the original the layer root is derived from the owner file, which with a separate state
+    // home is not the project's.
+    let root = ah.os.parent(ah.os.parent(ah.os.parent(p)))
+    if ah.queue.pending_in(ah.layer.state_under(root, ah.config.PROJECT)?, run) { return }
+    o.set("status", ah.json.text("complete"))
+    ah.queue.write_owner(p, o)?
+}
+
+fn gone(group: i64) -> bool needs { ah.os.Posix } {
+    if group > 0x7FFFFFFF { return false }
+    try {
+        let _ = ah.os.Posix.killpg(group.to_i32(), 0)?
+        false
+    } catch { e => e.code == std.os.ESRCH }
+}
+
+fn all_gone(groups: Vec<i64>) -> bool needs { ah.os.Posix } {
+    for g in groups { if !gone(g) { return false } }
+    true
+}
+
+fn adopt(mut cx: ah.config.Ctx, run: str, p: str) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let lk = ah.os.lock(ah.queue.owner_lock(p))?
+    defer ah.os.unlock(move lk)
+    if !ah.os.exists(p) { return }
+    let o = ah.os.read_json(p)?
+    if !o.is_obj() { return }
+    let groups = ah.queue.groups(o) ?? return
+    if (o.str_of("status") ?? "") != "active" || o.truthy_at("unverified_writer") || !all_gone(groups) { return }
+    if ah.queue.pending(cx, run)? { ah.promoter.drain(mut cx, run)? }
+    o.set("status", ah.json.text("complete"))
+    ah.queue.write_owner(p, o)?
+}
+
+/// Lands what tracked runs left behind, once every process group that wrote to them is gone.
+pub fn recover(mut cx: ah.config.Ctx) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let dir = ah.os.join(ah.layer.state_dir(cx, ah.config.PROJECT)?, "run_owners")
+    for n in ah.os.with_suffix(dir, ".json") {
+        let run = n[0..n.len() - 5].clone()
+        if run == ah.config.INTERACTIVE { continue }
+        try { adopt(mut cx, run, ah.queue.owner_path(cx, run)?)? } catch { e => {
+            if !e.is_os() && !e.is_value() && e.cls != "TypeError" { fail e }
+            ah.os.complain("could not recover abandoned run $run: ${e.show()}")
+        } }
+    }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "autoharness-blood",
+  "owner": {
+    "name": "autoharness-blood"
+  },
+  "plugins": [
+    {
+      "name": "autoharness",
+      "source": "./",
+      "description": "Independent Blood port of autoharness, not made or endorsed by the original project: learns skills from real runs and keeps the ones that get used."
+    }
+  ]
+}

@@ -1,0 +1,348 @@
+/// The only writer of the skill trees. A proposal is shaped in memory, judged in memory, and written
+/// only when nothing is wrong with it; SKILL.md goes last, so a reader never sees half a skill.
+namespace ah.promoter
+
+pub struct Verdict { pub ok: bool, pub action: ah.json.J, pub findings: Vec<ah.validate.Finding>, pub notes: Vec<str> }
+
+fn reject(action: ah.json.J, move findings: Vec<ah.validate.Finding>) -> Verdict { Verdict { ok: false, action: action.clone(), findings, notes: [] } }
+fn refuse(intent: ah.json.J, family: str, detail: str) -> Verdict { reject(intent.member("action"), [ah.validate.finding(family, detail)]) }
+
+fn text_of(intent: ah.json.J, key: str) -> str fails { ah.os.Exc } {
+    let v = intent.get(key) ?? fail ah.os.error("KeyError", ah.text.repr(key))
+    intent.str_of(key) ?? fail ah.os.error("TypeError", "expected str, not ${v.type_name()}")
+}
+
+/// The full text to land; null for a removal.
+fn shape(cx: ah.config.Ctx, intent: ah.json.J, action: str, level: str) -> ah.json.J needs { ah.os.World } fails { ah.os.Exc } {
+    if action == "create" || action == "update" {
+        if !intent.has("body") { fail ah.os.value("$action requires body") }
+        return intent.member("body")
+    }
+    if action == "patch" {
+        let live = ah.store.read_body(cx, level, ah.layer.name_at(intent, "name")?)? ?? fail ah.os.value("patch target has no live body")
+        return ah.json.J.Str(ah.store.apply_delta(live, text_of(intent, "old_string")?, text_of(intent, "new_string")?)?)
+    }
+    if action == "remove_file" || action == "delete" { return ah.json.J.Null }
+    fail ah.os.value("unknown action: ${intent.repr_at("action")}")
+}
+
+fn record(cx: ah.config.Ctx, level: str, name: str, intent: ah.json.J, evidence: str) needs { ah.os.World } fails { ah.os.Exc } {
+    let e = ah.json.obj()
+    e.set("action", intent.member("action"))
+    e.set("reason", intent.member("reason"))
+    e.set("evidence", ah.json.text(evidence))
+    for key in ["path", "absorbed_into"] { if intent.truthy_at(key) { e.set(key, intent.member(key)) } }
+    ah.sidecar.record(cx, level, name, e)?
+}
+
+/// Stores the redacted evidence under its own hash; the relative path.
+fn keep_evidence(mut cx: ah.config.Ctx, level: str, name: str, intent: ah.json.J) -> str needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let text = cx.rules.redact(text_of(intent, "evidence")?)
+    ah.os.encodable(text)?
+    let rel = "${ah.layer.EVIDENCE}${ah.text.sha256(text)}.md"
+    let p = ah.os.join(ah.layer.symbol_dir(cx, level, name)?, rel)
+    if !ah.os.exists(p) { ah.os.write_text(p, text)? }
+    rel
+}
+
+fn inside(dir: str, p: str, rel: str) needs { ah.os.World } fails { ah.os.Exc } {
+    if !ah.os.within(ah.os.resolve(p), ah.os.resolve(dir)) { fail ah.os.value("subfile escapes the skill dir: $rel") }
+}
+
+fn land_files(cx: ah.config.Ctx, level: str, name: str, files: ah.json.J) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let rels: Vec<str> = []
+    if files is .Obj(xs) { for i in 0..xs.len() { rels.push(xs[i].key.clone()) } }
+    rels.sort_unstable()
+    let dir = ah.layer.symbol_dir(cx, level, name)?
+    // Every path is checked before the first is written.
+    for r in rels {
+        ah.layer.check_subfile(r, false)?
+        inside(dir, ah.os.join(dir, r), r)?
+    }
+    for r in rels { ah.os.write_text(ah.os.join(dir, r), text_of(files, r)?)? }
+}
+
+fn remove_subfile(cx: ah.config.Ctx, level: str, name: str, rel: str) needs { ah.os.World } fails { ah.os.Exc } {
+    ah.layer.check_subfile(rel, false)?
+    let dir = ah.layer.symbol_dir(cx, level, name)?
+    let p = ah.os.join(dir, rel)
+    inside(dir, p, rel)?
+    let known = ah.json.obj()
+    known.set(rel, ah.json.text(""))
+    if ah.text.contains(ah.validate.references(ah.store.read_body(cx, level, name)? ?? "", ah.os.resolve(dir), known), rel) {
+        fail ah.os.value("$rel is still referenced by the live SKILL.md (patch the pointer out first)")
+    }
+    if ah.os.is_file(p) { ah.os.unlink(p)? }
+}
+
+/// Whether anything of someone's stands where a skill is to be created. The leftovers of our own
+/// crashed create and what a file manager drops do not count.
+fn occupied(dir: str) -> bool needs { ah.os.World } fails { ah.os.Exc } {
+    if ah.os.is_symlink(dir) { return true }
+    if !ah.os.is_dir(dir) { return ah.os.exists(dir) }
+    for n in ah.os.list(dir)? {
+        let p = ah.os.join(dir, n)
+        let debris = (n.ends_with(".tmp") && n != ".tmp") || n == ".DS_Store" || n == "Thumbs.db" || n == "desktop.ini"
+        if ah.os.is_symlink(p) || !ah.os.is_file(p) || !debris { return true }
+    }
+    false
+}
+
+fn land(mut cx: ah.config.Ctx, intent: ah.json.J, action: str, body: ah.json.J, level: str, name: str) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    if action == "delete" {
+        let evidence = keep_evidence(mut cx, level, name, intent)?
+        record(cx, level, name, intent, evidence)?
+        return ah.store.archive(cx, level, name)?
+    }
+    if action == "remove_file" {
+        remove_subfile(cx, level, name, text_of(intent, "path")?)?
+        let evidence = keep_evidence(mut cx, level, name, intent)?
+        return record(cx, level, name, intent, evidence)?
+    }
+    // The sidecar claims the directory first, so a create that dies midway is still known as ours.
+    if action == "create" && !ah.sidecar.read(cx, level, name)?.truthy() { ah.sidecar.create(cx, level, name, ah.store.request_count(cx, level)?)? }
+    land_files(cx, level, name, intent.member("files"))?
+    let evidence = keep_evidence(mut cx, level, name, intent)?
+    ah.os.write_text(ah.store.skill_path(cx, level, name)?, body.show())?
+    if action == "create" { ah.store.exclude_from_git(ah.layer.skills_dir(cx, level), cx.cfg.prefix) } else { let _ = ah.sidecar.bump(cx, level, name, "patch")? }
+    record(cx, level, name, intent, evidence)?
+}
+
+/// A change for a skill that is not ours: noted, never carried out.
+fn suggestion(intent: ah.json.J) -> Verdict {
+    let out: Vec<ah.validate.Finding> = []
+    for key in ["name", "reason", "evidence"] {
+        if ah.text.blank(intent.str_of(key) ?? "") { out.push(ah.validate.finding("schema", "suggest $key must be a non-empty string")) }
+    }
+    let extra: Vec<str> = []
+    for key in ["level", "body", "old_string", "new_string", "files", "path", "absorbed_into"] { if intent.has(key) { extra.push(key.clone()) } }
+    if extra.len() > 0 { out.push(ah.validate.finding("schema", "suggest takes no mutation fields: ${ah.text.joined(extra, ", ")}")) }
+    Verdict { ok: out.len() == 0, action: intent.member("action"), findings: out, notes: [] }
+}
+
+/// The text of a `ValueError` or `KeyError`; anything else goes on.
+fn expected(e: ah.os.Exc) -> str fails { ah.os.Exc } {
+    if e.is_value() || e.cls == "KeyError" { return e.msg.clone() }
+    fail e.clone()
+}
+
+fn promote(mut cx: ah.config.Ctx, intent: ah.json.J) -> Verdict needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let action = intent.str_of("action") ?? ""
+    if action == "suggest" { return suggestion(intent) }
+    if action == "create" {
+        try { ah.layer.check_new_name(ah.layer.name_at(intent, "name")?)? } catch { e => return refuse(intent, "shape", expected(e)?) }
+    }
+    let level = try { if action == "create" { intent.str_of("level") } else { ah.store.find(cx, ah.layer.name_at(intent, "name")?)? } } catch { e => return refuse(intent, "routing", expected(e)?) }
+    let lyr = level ?? ""
+    if lyr != ah.config.GLOBAL && lyr != ah.config.PROJECT { return refuse(intent, "routing", "unresolved/illegal level") }
+    if lyr == ah.config.GLOBAL && cx.cfg.disable_global { return refuse(intent, "routing", "global layer is disabled by AUTOHARNESS_DISABLE_GLOBAL") }
+    let name = ah.layer.name_at(intent, "name")?
+    if action == "create" {
+        let other = if lyr == ah.config.GLOBAL { ah.config.PROJECT } else { ah.config.GLOBAL }
+        if ah.store.exists(cx, other, name)? { return refuse(intent, "routing", "${ah.text.repr(name)} is already live in the $other layer") }
+    }
+    if lyr != ah.config.GLOBAL { return resolved(mut cx, intent, action, name, lyr)? }
+    // Other projects write to the global library too.
+    let lk = ah.os.lock(ah.os.join(ah.layer.state_dir(cx, lyr)?, "promote.lock"))?
+    defer ah.os.unlock(move lk)
+    resolved(mut cx, intent, action, name, lyr)?
+}
+
+fn resolved(mut cx: ah.config.Ctx, intent: ah.json.J, action: str, name: str, level: str) -> Verdict needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let body = try { shape(cx, intent, action, level)? } catch { e => return refuse(intent, "shape", expected(e)?) }
+    let dir = ah.layer.symbol_dir(cx, level, name)?
+    let created: Option<bool> = .None
+    if action != "create" || occupied(dir)? { created = .Some(ah.sidecar.ours(cx, level, name)?) }
+
+    // A delete that says it was folded into another skill must name a live one of ours.
+    let umbrella: Option<str> = .None
+    let target: str = ""
+    if action == "delete" && intent.truthy_at("absorbed_into") {
+        let home = try { ah.store.find(cx, ah.layer.name_at(intent, "absorbed_into")?)? } catch { e => return refuse(intent, "absorbed_into", expected(e)?) }
+        target = ah.layer.name_at(intent, "absorbed_into")?
+        let valid = match home { .Some(l) => target != name && ah.sidecar.ours(cx, l, target)?, .None => false }
+        if !valid { return refuse(intent, "absorbed_into", "umbrella ${ah.text.repr(target)} is not a live self-produced skill") }
+        umbrella = home
+    }
+
+    let findings = ah.validate.validate(mut cx, intent, body, level, created, dir)?
+    if findings.len() > 0 { return reject(intent.member("action"), findings) }
+    let earned = if umbrella.is_some() { ah.sidecar.read(cx, level, name)? } else { ah.json.J.Null }
+    try { land(mut cx, intent, action, body, level, name)? } catch { e => {
+        if e.is_value() { return refuse(intent, "landing", e.msg) }
+        fail e
+    } }
+    if umbrella is .Some(l) { ah.sidecar.credit(cx, l, target, earned.or_zero("use"), earned.or_zero("view"))? }
+    let notes: Vec<str> = []
+    if (action == "create" || action == "update") && ah.front.fields_or_none(body.show()).text("category").len() == 0 { notes.push("category") }
+    Verdict { ok: true, action: intent.member("action"), findings: [], notes }
+}
+
+/// Trouble of the machine, not of the proposal: disk, quota, I/O, pressure.
+fn environmental(e: ah.os.Exc) -> bool {
+    if e.retry { return true }
+    for code in [std.os.ENOSPC, if std.os.target() is .MacOs { 69 } else { 122 }, std.os.EIO, std.os.EROFS, std.os.EAGAIN, std.os.EINTR, std.os.EBUSY, std.os.ENFILE, std.os.EMFILE] { if e.errno == code { return true } }
+    false
+}
+
+fn promote_one(mut cx: ah.config.Ctx, intent: ah.json.J) -> Verdict needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    if intent.has_key(ah.queue.UNREADABLE) { return reject(ah.json.J.Null, [ah.validate.finding("queue", "unreadable queue line: ${intent.repr_at(ah.queue.UNREADABLE)}")]) }
+    try { promote(mut cx, intent)? } catch { e => {
+        if environmental(e) { fail e }
+        refuse(intent, "crash", e.show())
+    } }
+}
+
+/// The skill the intent writes, `""` for none.
+fn writes(intent: ah.json.J) -> str {
+    let a = intent.str_of("action") ?? ""
+    if a == "create" || a == "update" || a == "patch" { intent.str_of("name") ?? "" } else { "" }
+}
+
+/// Whether a rejection is only about a skill that this run may still write.
+fn waits(v: Verdict, written: Vec<str>) -> bool {
+    let head = "referenced skill "
+    let tail = " does not exist"
+    for f in v.findings {
+        if f.family != "structure" || !f.detail.starts_with(head) || !f.detail.ends_with(tail) || f.detail.len() < head.len() + tail.len() { continue }
+        if ah.text.contains(written, f.detail[head.len()..f.detail.len() - tail.len()]) { return true }
+    }
+    false
+}
+
+/// Judges a run in queue order. A delete that folds into a skill the same run writes waits for that
+/// write; a pointer to a skill the run writes is tried again once something landed.
+fn promote_run(mut cx: ah.config.Ctx, intents: Vec<ah.json.J>) -> Vec<Verdict> needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let written: Vec<str> = []
+    for x in intents { if writes(x).len() > 0 { written.push(writes(x)) } }
+    let out: Vec<Verdict> = []
+    let held: Vec<u64> = []
+    let waiting: Vec<u64> = []
+    for i in 0..intents.len() {
+        let x = intents[i].clone()
+        let name = x.str_of("name")
+        if (x.str_of("action") ?? "") == "delete" && name is .Some(n) && !ah.text.contains(written, n) && ah.text.contains(written, x.str_of("absorbed_into") ?? "") {
+            held.push(i)
+            out.push(reject(ah.json.J.Null, []))
+            continue
+        }
+        let v = promote_one(mut cx, x)?
+        if waits(v, written) { waiting.push(i) }
+        out.push(v)
+    }
+    while waiting.len() > 0 {
+        let still: Vec<u64> = []
+        let progress = false
+        for i in waiting {
+            out[i] = promote_one(mut cx, intents[i])?
+            if out[i].ok { progress = true } else if waits(out[i], written) { still.push(i) }
+        }
+        if !progress { break }
+        waiting = still
+    }
+    let failed: Vec<str> = []
+    for i in 0..intents.len() { if !out[i].ok && writes(intents[i]).len() > 0 { failed.push(writes(intents[i])) } }
+    for i in held {
+        let into = intents[i].str_of("absorbed_into") ?? ""
+        out[i] = if ah.text.contains(failed, into) { refuse(intents[i], "absorbed_into", "umbrella ${ah.text.repr(into)} was rejected in this run") } else { promote_one(mut cx, intents[i])? }
+    }
+    out
+}
+
+fn texts(xs: [str]) -> ah.json.J {
+    let out: Vec<ah.json.J> = []
+    for x in xs { out.push(ah.json.text(x)) }
+    ah.json.J.Arr(out)
+}
+
+/// Writes what became of every proposal: `runs/<run>.json` for good, `last_run.json` for the next
+/// session's first line.
+fn account(mut cx: ah.config.Ctx, run: str, intents: Vec<ah.json.J>, verdicts: Vec<Verdict>) -> ah.json.J needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let rows: Vec<ah.json.J> = []
+    let families: Vec<str> = []
+    let suggestions: Vec<ah.json.J> = []
+    let landed: u64 = 0
+    let suggested: u64 = 0
+    let rejected: u64 = 0
+    let absorbed: u64 = 0
+    let bare: u64 = 0
+    for i in 0..intents.len() {
+        let x = intents[i].clone()
+        let v = verdicts[i].clone()
+        let row = ah.json.obj()
+        row.set("action", v.action.clone())
+        row.set("name", x.member("name"))
+        row.set("ok", ah.json.J.Bool(v.ok))
+        let names: Vec<str> = []
+        for f in v.findings {
+            names.push(f.family.clone())
+            if !ah.text.contains(families, f.family) { families.push(f.family.clone()) }
+        }
+        row.set("findings", texts(names))
+        row.set("notes", texts(v.notes))
+        let hint = (x.str_of("action") ?? "") == "suggest"
+        if !v.ok { rejected += 1 } else if hint {
+            suggested += 1
+            let text = cx.rules.redact(x.str_of("reason") ?? "")
+            row.set("suggestion", ah.json.text(text))
+            row.set("evidence", ah.json.text(cx.rules.redact(x.str_of("evidence") ?? "")))
+            let s = ah.json.obj()
+            s.set("owner", x.member("name"))
+            s.set("suggestion", ah.json.text(text))
+            suggestions.push(s)
+        } else {
+            landed += 1
+            if (x.str_of("action") ?? "") == "delete" && x.truthy_at("absorbed_into") { absorbed += 1 }
+        }
+        if ah.text.contains(v.notes, "category") { bare += 1 }
+        rows.push(row)
+    }
+    families.sort_unstable()
+    let state = ah.layer.state_dir(cx, ah.config.PROJECT)?
+    let full = ah.json.obj()
+    full.set("run_id", ah.json.text(run))
+    full.set("verdicts", ah.json.J.Arr(rows))
+    ah.os.write_text(ah.os.join(state, "runs/$run.json"), ah.json.pretty(full))?
+    let last = ah.json.obj()
+    last.set("run_id", ah.json.text(run))
+    last.set("landed", ah.json.count(landed))
+    last.set("rejected", ah.json.count(rejected))
+    last.set("suggested", ah.json.count(suggested))
+    last.set("absorbed", ah.json.count(absorbed))
+    last.set("families", texts(families))
+    last.set("suggestions", ah.json.J.Arr(suggestions))
+    last.set("uncategorized", ah.json.count(bare))
+    ah.os.write_text(ah.os.join(state, "last_run.json"), ah.json.raw(last))?
+    full
+}
+
+fn drain_one(mut cx: ah.config.Ctx, run: str, mut done: Vec<ah.json.J>) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let intents = ah.queue.take(cx, run)?
+    try {
+        let verdicts = promote_run(mut cx, intents)?
+        if intents.len() > 0 { done.push(account(mut cx, run, intents, verdicts)?) }
+    } catch { e => {
+        ah.queue.release(cx, run)?
+        fail e
+    } }
+    ah.queue.drop_claim(cx, run)?
+}
+
+fn drain_all(mut cx: ah.config.Ctx, run: str, mut done: Vec<ah.json.J>) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let lk = ah.os.lock(ah.os.join(ah.layer.state_dir(cx, ah.config.PROJECT)?, "drain.lock"))?
+    defer ah.os.unlock(move lk)
+    let _ = ah.store.sweep(cx)?
+    // Queues whose run died before its own drain. A live or tracked run is left to its owner.
+    for other in ah.queue.orphans(cx)? {
+        if other == run || ah.os.held(ah.queue.live_lock(cx, other)?)? || ah.os.exists(ah.queue.owner_path(cx, other)?) { continue }
+        drain_one(mut cx, other, mut done)?
+    }
+    drain_one(mut cx, run, mut done)?
+}
+
+/// Lands what the run staged, one drain per project at a time, and notifies once the lock is free.
+pub fn drain(mut cx: ah.config.Ctx, run: str) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let done: Vec<ah.json.J> = []
+    drain_all(mut cx, run, mut done)?
+    for r in done { ah.notify.send(mut cx, r) }
+}

@@ -1,0 +1,116 @@
+/// Tells the operator at once what a run landed or rejected. Off by default, and never able to fail a
+/// drain: every error ends here.
+namespace ah.notify
+
+const TITLE: str = "autoharness"
+
+/// A proposed name may hold anything: control characters out, secrets out, then cut.
+fn clean(mut cx: ah.config.Ctx, name: ah.json.J) -> str {
+    let raw: str = if name.truthy() { name.show() } else { "?" }
+    let b: [u8] = raw
+    let kept = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let p = ah.text.at(b, i)
+        if ah.text.is_printable(p.c) { kept.push_bytes(b[i..i + p.n]) }
+        i += p.n
+    }
+    let s = ah.text.head(cx.rules.redact(kept.into_str_lossy()), 64)
+    if s.len() > 0 { s } else { "?" }
+}
+
+fn listing(xs: Vec<str>) -> str {
+    if xs.len() <= 5 { return ah.text.joined(xs, ", ") }
+    "${ah.text.joined(xs.view_of()[0..5], ", ")} +${xs.len() - 5} more"
+}
+
+/// `create foo, patch bar · rejected: baz`
+pub fn summary(mut cx: ah.config.Ctx, rows: Vec<ah.json.J>) -> str {
+    let landed: Vec<str> = []
+    let rejected: Vec<str> = []
+    for r in rows {
+        let name = clean(mut cx, r.member("name"))
+        if r.truthy_at("ok") { landed.push("${r.member("action").show()} $name") } else { rejected.push(name) }
+    }
+    let parts: Vec<str> = []
+    if landed.len() > 0 { parts.push(listing(landed)) }
+    if rejected.len() > 0 { parts.push("rejected: ${listing(rejected)}") }
+    ah.text.joined(parts, " · ")
+}
+
+/// Splits a command line the way a POSIX shell quotes; `None` for an open quote or a loose backslash.
+pub fn split_words(s: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let open = false
+    let quote: u8 = 0
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if quote != 0 {
+            if c == quote { quote = 0 } else if c == '\\' && quote == '"' {
+                if i >= b.len() { return .None }
+                if b[i] != '"' && b[i] != '\\' { word.push_byte(c) }
+                word.push_byte(b[i])
+                i += 1
+            } else { word.push_byte(c) }
+        } else if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            if open {
+                out.push(std.text.from_utf8_lossy(word.view_of()))
+                word.clear()
+            }
+            open = false
+        } else {
+            open = true
+            if c == '"' || c == '\'' { quote = c } else if c == '\\' {
+                if i >= b.len() { return .None }
+                word.push_byte(b[i])
+                i += 1
+            } else { word.push_byte(c) }
+        }
+    }
+    if quote != 0 { return .None }
+    if open { out.push(word.into_str_lossy()) }
+    .Some(out)
+}
+
+fn quiet(cx: ah.config.Ctx, argv: Vec<str>, env: Vec<str>, input: str) needs { ah.os.World } {
+    try { let _ = ah.os.run(argv, env, "", input, false, cx.cfg.notify_timeout.to_u64().saturating_mul(1_000_000_000))? } catch { _ => {} }
+}
+
+/// `record` is a run account: `run_id` and `verdicts`.
+pub fn send(mut cx: ah.config.Ctx, record: ah.json.J) needs { ah.os.World } {
+    let desktop = cx.cfg.notify == "desktop"
+    if !desktop && cx.cfg.notify_cmd.len() == 0 { return }
+    let rows: Vec<ah.json.J> = match record.get("verdicts") { .Some(v) => match v { .Arr(xs) => xs.clone(), _ => [] }, .None => [] }
+    let line = summary(mut cx, rows)
+    if line.len() == 0 { return }
+    if desktop {
+        // The message travels as an argument, so AppleScript never parses it.
+        if std.os.target() is .MacOs {
+            quiet(cx, ["osascript", "-e", "on run argv", "-e", "display notification (item 1 of argv) with title (item 2 of argv)", "-e", "end run", line.clone(), TITLE], ah.os.environ([]), "")
+        } else if std.sys.which("notify-send", .BinaryOnly).is_some() { quiet(cx, ["notify-send", TITLE, line.clone()], ah.os.environ([]), "") }
+    }
+    let argv = split_words(cx.cfg.notify_cmd) ?? return
+    if argv.len() == 0 { return }
+    let safe: Vec<ah.json.J> = []
+    for r in rows {
+        let copy = r.clone()
+        copy.set("name", ah.json.text(clean(mut cx, r.member("name"))))
+        safe.push(copy)
+    }
+    let out = record.clone()
+    out.set("verdicts", ah.json.J.Arr(safe))
+    // The guard keeps a notifier that starts an agent from being reflected on.
+    quiet(cx, argv, ah.os.environ([("AUTOHARNESS_NOTIFY_SUMMARY", line), (ah.config.CHILD_ENV, "1")]), ah.json.raw(out))
+}
+
+test "summary and words" {
+    let cx = ah.config.over(ah.config.Cfg {}, "/p", "/g")
+    let rows: Vec<ah.json.J> = [ah.json.parse("{\"ok\":true,\"action\":\"create\",\"name\":\"foo\"}")?, ah.json.parse("{\"ok\":false,\"name\":\"b\\naz\"}")?]
+    assert summary(mut cx, rows) == "create foo · rejected: baz"
+    assert (split_words("a 'b c' \"d\\\"e\" f\\ g ''") ?? []) == ["a", "b c", "d\"e", "f g", ""]
+    assert split_words("a 'b").is_none()
+}

@@ -1,0 +1,105 @@
+/// What travels with a skill: its counters (`.sidecar.json`) and its append-only history
+/// (`.ledger.jsonl`).
+namespace ah.sidecar
+
+pub fn path(cx: ah.config.Ctx, layer: str, name: str) -> str fails { ah.os.Exc } { ah.os.join(ah.layer.symbol_dir(cx, layer, name)?, ".sidecar.json") }
+
+pub fn sum(a: ah.json.J, b: ah.json.J) -> ah.json.J fails { ah.os.Exc } {
+    try { ah.json.add(a, b)? } catch { ah.json.NotNumbers { a: x, b: y } => fail ah.os.error("TypeError", "unsupported operand type(s) for +: '$x' and '$y'") }
+}
+
+/// `{}` when there is none; the older single `calls` counter moves into `use`.
+pub fn read(cx: ah.config.Ctx, layer: str, name: str) -> ah.json.J needs { ah.os.World } fails { ah.os.Exc } {
+    let p = path(cx, layer, name)?
+    if !ah.os.exists(p) { return ah.json.obj() }
+    let data = ah.os.read_json(p)?
+    if !data.is_obj() { fail ah.os.error("AttributeError", "'${data.type_name()}' object has no attribute 'get'") }
+    if data.take("calls") is .Some(calls) { data.set("use", sum(data.or_zero("use"), calls)?) }
+    data
+}
+
+pub fn write(cx: ah.config.Ctx, layer: str, name: str, data: ah.json.J) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    ah.os.write_text(path(cx, layer, name)?, ah.json.pretty(data))?
+}
+
+pub fn create(cx: ah.config.Ctx, layer: str, name: str, anchor: i64) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let data = ah.json.obj()
+    data.set("created_by", ah.json.text("agent"))
+    data.set("use", ah.json.J.Int(0))
+    data.set("view", ah.json.J.Int(0))
+    data.set("patch", ah.json.J.Int(0))
+    data.set("anchor", ah.json.J.Int(anchor))
+    data.set("verification", ah.json.J.Null)
+    write(cx, layer, name, data)?
+}
+
+fn number(j: ah.json.J, key: str) -> f64 fails { ah.os.Exc } {
+    j.or_zero(key).number() ?? fail ah.os.error("TypeError", "'>' not supported between instances of '${j.or_zero(key).type_name()}' and 'int'")
+}
+
+/// Adds one to `key` (`use`, `view` or `patch`) under the symbol's lock; the new count.
+pub fn bump(cx: ah.config.Ctx, layer: str, name: str, key: str) -> ah.json.J needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let lk = ah.os.lock(ah.layer.symbol_lock(cx, layer, name)?)?
+    defer ah.os.unlock(move lk)
+    let data = read(cx, layer, name)?
+    if !data.truthy() { fail ah.os.Exc { cls: "FileNotFoundError", msg: path(cx, layer, name)?, errno: std.os.ENOENT } }
+    let next = sum(data.or_zero(key), ah.json.J.Int(1))?
+    data.set(key, next.clone())
+    // The first use after a patch marks the patch as reused.
+    if key == "use" && number(data, "patch")? > number(data, "reused_gen")? { data.set("reused_gen", data.member("patch")) }
+    write(cx, layer, name, data)?
+    next
+}
+
+/// Adds counts earned by a skill that was folded into this one.
+pub fn credit(cx: ah.config.Ctx, layer: str, name: str, uses: ah.json.J, views: ah.json.J) needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    if !uses.truthy() && !views.truthy() { return }
+    let lk = ah.os.lock(ah.layer.symbol_lock(cx, layer, name)?)?
+    defer ah.os.unlock(move lk)
+    let data = read(cx, layer, name)?
+    if !data.truthy() { return }
+    data.set("use", sum(data.or_zero("use"), uses)?)
+    data.set("view", sum(data.or_zero("view"), views)?)
+    write(cx, layer, name, data)?
+}
+
+pub fn ours(cx: ah.config.Ctx, layer: str, name: str) -> bool needs { ah.os.World } fails { ah.os.Exc } {
+    (read(cx, layer, name)?.str_of("created_by") ?? "") == "agent"
+}
+
+pub fn unreadable(e: ah.os.Exc) -> bool { e.is_os() || e.is_value() || e.cls == "TypeError" || e.cls == "AttributeError" }
+
+/// The same, with a broken sidecar counted as someone else's skill.
+pub fn ours_safe(cx: ah.config.Ctx, layer: str, name: str) -> bool needs { ah.os.World } {
+    try { ours(cx, layer, name)? } catch { _ => {
+        ah.os.complain("treating skill with unreadable sidecar as hand-written: $layer/$name")
+        false
+    } }
+}
+
+// --- ledger ---
+
+fn ledger(cx: ah.config.Ctx, layer: str, name: str) -> str fails { ah.os.Exc } { ah.os.join(ah.layer.symbol_dir(cx, layer, name)?, ".ledger.jsonl") }
+
+pub fn record(cx: ah.config.Ctx, layer: str, name: str, entry: ah.json.J) needs { ah.os.World } fails { ah.os.Exc } {
+    let p = ledger(cx, layer, name)?
+    let lk = ah.os.lock("$p.lock")?
+    defer ah.os.unlock(move lk)
+    ah.os.append_line(p, ah.json.raw(entry))?
+}
+
+/// The entries of a live skill, or of one in the archive. A torn line is skipped.
+pub fn history(cx: ah.config.Ctx, layer: str, name: str, archived: bool) -> Vec<ah.json.J> needs { ah.os.World } fails { ah.os.Exc } {
+    let live = ledger(cx, layer, name)?
+    let p = if archived { ah.os.join(ah.layer.archive_dir(cx, layer)?, "$name/.ledger.jsonl") } else { live }
+    let out: Vec<ah.json.J> = []
+    if !ah.os.exists(p) { return out }
+    let lk = ah.os.lock("$p.lock")?
+    defer ah.os.unlock(move lk)
+    if !ah.os.exists(p) { return out }
+    for line in ah.os.read_lossy(p)?.split("\n") {
+        if ah.text.blank(line) { continue }
+        try { out.push(ah.json.parse(line)?) } catch { _ => {} }
+    }
+    out
+}

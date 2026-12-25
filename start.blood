@@ -1,0 +1,170 @@
+/// SessionStart: archives skills that no one uses, then tells the session what the last run did and
+/// which skills are managed here.
+namespace ah.start
+
+const INDEX_HEADER: str = "Autoharness-managed skills are already present with full descriptions in Claude Code's native skill list. You MUST consider loading a matching skill before proceeding. This compact map adds category and ownership layer only."
+
+/// On one line, and at most `n` characters.
+pub fn line(s: str, n: u64) -> str { ah.text.head(ah.text.collapse(s), n) }
+
+/// The project layer of a linked worktree lives in the main checkout, where the host does not look.
+fn read_hint(cx: ah.config.Ctx, cwd: ah.json.J) -> Option<str> needs { ah.os.World } fails { ah.os.Exc } {
+    if !cwd.truthy() { return .None }
+    let skills = ah.os.resolve(ah.layer.skills_dir(cx, ah.config.PROJECT))
+    let dir = match cwd { .Str(s) => s.clone(), _ => fail ah.os.error("TypeError", "argument should be a str or an os.PathLike object where __fspath__ returns a str, not '${cwd.type_name()}'") }
+    if ah.os.within(ah.os.resolve(ah.os.absolute(dir)), ah.os.parent(ah.os.parent(skills))) { return .None }
+    .Some("[project] skills live outside this checkout, so the Skill tool cannot load them: Read $skills/<name>/SKILL.md instead.")
+}
+
+struct Entry { category: str, line: str }
+
+fn compact_map(entries: Vec<Entry>, hint: Option<str>) -> str {
+    let out: str = INDEX_HEADER
+    if hint is .Some(h) {
+        out.push("\n\n")
+        out.push(line(h, 512))
+    }
+    out.push("\n")
+    let shown: u64 = 0
+    let category: Option<str> = .None
+    for e in entries {
+        let next: str = ""
+        let same = category is .Some(c) && c == e.category
+        if !same { next.push("\n## ${e.category}") }
+        next.push("\n${e.line}")
+        let left = entries.len() - shown - 1
+        let tail: u64 = if left > 0 { more(left).len() } else { 0 }
+        if out.len() + next.len() + tail > ah.config.SESSION_INDEX_MAX_BYTES { break }
+        out.push(next)
+        category = .Some(e.category.clone())
+        shown += 1
+    }
+    if shown < entries.len() { out.push(more(entries.len() - shown)) }
+    out
+}
+
+fn more(n: u64) -> str { "\n\n... $n more managed skills; use the native list for the complete set." }
+
+/// The categories and layers of the managed skills; `None` for an empty library.
+pub fn recall_index(cx: ah.config.Ctx, cwd: ah.json.J) -> Option<str> needs { ah.os.World } fails { ah.os.Exc } {
+    if cx.cfg.index_suspended { return .None }
+    let found: Vec<Entry> = []
+    let listed: Vec<str> = []
+    let project = false
+    for l in cx.layers() {
+        let dir = ah.layer.skills_dir(cx, l)
+        for n in ah.os.skills_in(dir) {
+            let folder = ah.os.join(dir, n)
+            let real = ah.os.resolve(folder)
+            if ah.text.contains(listed, real) || !ah.layer.name_ok(n) { continue }
+            let managed = try { ah.sidecar.ours(cx, l, n)? } catch { e => {
+                if !ah.sidecar.unreadable(e) { fail e }
+                ah.os.complain("skipping skill with unreadable sidecar: $folder")
+                false
+            } }
+            if !managed { continue }
+            let p = ah.os.join(folder, "SKILL.md")
+            let body = try { ah.os.read_text(p)? } catch { _ => {
+                ah.os.complain("skipping unreadable skill description: $p")
+                continue
+            } }
+            let cat = ah.front.fields_or_none(body).text("category")
+            let shown = line(if cat.len() > 0 { cat } else { "general" }, 64)
+            found.push(Entry { category: if shown.len() > 0 { shown } else { "general" }, line: "- ${line(n, 64)} [$l]" })
+            listed.push(real)
+            if l == ah.config.PROJECT { project = true }
+        }
+    }
+    if found.len() == 0 { return .None }
+    found.sort_by { a, b => { let c = std.text.cmp(a.category, b.category); if c == .Equal { std.text.cmp(a.line, b.line) } else { c } } }
+    .Some(compact_map(found, if project { read_hint(cx, cwd)? } else { .None }))
+}
+
+fn shown(j: ah.json.J, key: str, default: str) -> str { if j.has_key(key) { j.member(key).show() } else { default.clone() } }
+
+/// One line about the previous drain, given once.
+pub fn last_run(cx: ah.config.Ctx) -> Option<str> needs { ah.os.World } fails { ah.os.Exc } {
+    let p = ah.os.join(ah.layer.state_dir(cx, ah.config.PROJECT)?, "last_run.json")
+    if !ah.os.exists(p) { return .None }
+    // Each reader takes the file under a name of its own.
+    let mine = "$p.${ah.os.uuid4()?}.consuming"
+    try { ah.os.rename(p, mine)? } catch { _ => return .None }
+    let last = try { ah.os.read_json(mine)? } catch { _ => ah.json.J.Null }
+    try { ah.os.unlink(mine)? } catch { _ => {} }
+    if !last.is_obj() { return .None }
+    let out = "autoharness last run (${shown(last, "run_id", "unknown")}): landed ${shown(last, "landed", "0")}, rejected ${shown(last, "rejected", "0")}"
+    if last.member("families") is .Arr(xs) {
+        let names: Vec<str> = []
+        for x in xs { if x is .Str(s) { names.push(s.clone()) } }
+        if xs.len() > 0 && names.len() == xs.len() { out.push(" (${ah.text.joined(names, ", ")})") }
+    }
+    if last.truthy_at("absorbed") { out.push("; merged ${last.member("absorbed").show()} into umbrellas") }
+    if last.truthy_at("suggested") { out.push("; recorded ${last.member("suggested").show()} read-only owner suggestion(s)") }
+    if last.truthy_at("uncategorized") { out.push("; ${last.member("uncategorized").show()} landed with no category (grouped under general)") }
+    if last.member("suggestions") is .Arr(xs) {
+        let said: Vec<str> = []
+        for i in 0..std.num.min(xs.len(), 3) {
+            let x = xs[i].clone()
+            if !x.is_obj() { continue }
+            let owner = line(if x.truthy_at("owner") { x.member("owner").show() } else { "unknown owner" }, 80)
+            let text = line(if x.truthy_at("suggestion") { x.member("suggestion").show() } else { "review suggested change" }, 160)
+            said.push("$owner: $text")
+        }
+        if said.len() > 0 { out.push("; read-only suggestions: ${ah.text.joined(said, " | ")}") }
+    }
+    .Some(out)
+}
+
+/// A counter kept as a plain whole number, else `None`.
+fn whole(j: ah.json.J, key: str) -> Option<i64> { match j.or_zero(key) { .Int(n) => .Some(n), _ => .None } }
+
+fn members(cx: ah.config.Ctx, l: str) -> Vec<ah.store.Member> needs { ah.os.World } fails { ah.os.Exc } {
+    let out: Vec<ah.store.Member> = []
+    let dir = ah.layer.skills_dir(cx, l)
+    for n in ah.os.skills_in(dir) {
+        if !ah.layer.name_ok(n) { continue }
+        let bad = "skipping skill with unreadable sidecar: ${ah.os.join(dir, n)}"
+        let s = try { ah.sidecar.read(cx, l, n)? } catch { e => {
+            if !ah.sidecar.unreadable(e) { fail e }
+            ah.os.complain(bad)
+            continue
+        } }
+        if (s.str_of("created_by") ?? "") != "agent" { continue }
+        let uses = whole(s, "use")
+        let views = whole(s, "view")
+        let anchor = whole(s, "anchor")
+        if uses is .Some(u) && views is .Some(v) && anchor is .Some(a) { out.push(ah.store.Member { name: n.clone(), uses: u, views: v, anchor: a }) } else { ah.os.complain(bad) }
+    }
+    out
+}
+
+/// `{"archived": {layer: names}, "context": text or null}`
+pub fn run(mut cx: ah.config.Ctx, cwd: ah.json.J) -> ah.json.J needs { ah.os.World, ah.os.Posix } fails { ah.os.Exc } {
+    let out = ah.json.obj()
+    if cx.cfg.child {
+        // A child must not take the user's summary line or archive beside its parent.
+        out.set("archived", ah.json.obj())
+        out.set("context", ah.json.J.Null)
+        out.set("reason", ah.json.text("recursion_guard"))
+        return out
+    }
+    ah.owners.recover(mut cx)?
+    let archived = ah.json.obj()
+    for l in cx.layers() {
+        let global = l == ah.config.GLOBAL
+        let all = members(cx, l)?
+        let names = ah.store.evaluate(all, ah.store.request_count(cx, l)?, if global { cx.cfg.maturity_global } else { cx.cfg.maturity_project }, if global { cx.cfg.capacity_global } else { cx.cfg.capacity_project }, cx.cfg.graduation_suspended)
+        let row: Vec<ah.json.J> = []
+        for n in names {
+            ah.store.archive(cx, l, n)?
+            row.push(ah.json.text(n))
+        }
+        archived.set(l, ah.json.J.Arr(row))
+    }
+    out.set("archived", archived)
+    let parts: Vec<str> = []
+    if last_run(cx)? is .Some(s) { parts.push(s) }
+    if recall_index(cx, cwd)? is .Some(s) { parts.push(s) }
+    out.set("context", if parts.len() > 0 { ah.json.text(ah.text.joined(parts, "\n\n")) } else { ah.json.J.Null })
+    out
+}

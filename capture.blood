@@ -1,0 +1,153 @@
+/// The transcript handed to the reflector: the raw records since the last reflection, clipped and
+/// redacted, and a short digest of the exchanges before them. The transcript itself is only read.
+namespace ah.capture
+
+const MARK: str = "...[truncated]"
+
+/// `s` cut to `n` bytes without a split character.
+fn cut(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let b: [u8] = s
+    let e = n
+    while e > 0 && (b[e] & 0xC0) == 0x80 { e -= 1 }
+    s[0..e].clone()
+}
+
+fn clip(line: str, cap: u64) -> str {
+    if line.len() <= cap { return line.clone() }
+    "${cut(line, cap - MARK.len())}$MARK"
+}
+
+/// Joins newest-first records oldest first, dropping the oldest until they fit in `cap`.
+fn bounded(newest: Vec<str>, cap: u64) -> str {
+    let total: u64 = 0
+    for x in newest { total += x.len() + 1 }
+    let keep = newest.len()
+    let out = std.bytes.Bytes.with_capacity(std.num.min(total, cap) + 16)
+    if total > cap + 1 {
+        keep = 0
+        let left = cap - MARK.len()
+        while keep < newest.len() && newest[keep].len() + 1 <= left {
+            left -= newest[keep].len() + 1
+            keep += 1
+        }
+        out.push_str(MARK)
+        if keep > 0 { out.push_byte('\n') }
+    }
+    for i in 0..keep {
+        out.push_str(newest[keep - 1 - i])
+        if i + 1 < keep { out.push_byte('\n') }
+    }
+    out.into_str_lossy()
+}
+
+/// Redaction can make text longer; the end is what matters then.
+fn fit(text: str, cap: u64) -> str {
+    if text.len() <= cap { return text.clone() }
+    let b: [u8] = text
+    let from = text.len() - (cap - MARK.len())
+    while from < b.len() && (b[from] & 0xC0) == 0x80 { from += 1 }
+    "$MARK${text[from..].clone()}"
+}
+
+fn read_range(p: str, from: u64, to: u64) -> str needs { ah.os.World } fails { ah.os.Exc } {
+    let b = std.bytes.Bytes.with_capacity(to - from)
+    let fd = ah.os.open(p, .Read, 0)?
+    defer ah.os.unlock(move fd)
+    let at = from
+    while at < to {
+        let n = try { std.sys.Fs.read_at(fd, at, to - at, mut b)? } catch { e => fail ah.os.of_io(e, "") }
+        if n == 0 { break }
+        at += n
+    }
+    b.into_str_lossy()
+}
+
+pub struct Window { pub text: str, pub end: u64 }
+
+/// The records from byte `offset` on, and where the next window starts.
+pub fn window(mut rules: ah.redact.Rules, path: str, offset: i64) -> Window needs { ah.os.World } fails { ah.os.Exc } {
+    if !ah.os.exists(path) { return Window { text: "", end: 0 } }
+    let end = ah.os.stat(path)?.len
+    // A mark that no longer fits means the file was rewritten: start over.
+    let from: u64 = if offset < 0 || offset.to_u64() > end { 0 } else { offset.to_u64() }
+    let tail = read_range(path, from, end)?
+    let lines = ah.text.line_ranges(tail)
+    let kept: Vec<str> = []
+    let total: u64 = 0
+    for k in 0..lines.len() {
+        let r = lines[lines.len() - 1 - k]
+        let line = clip(tail[r.0..r.1].clone(), ah.config.RECORD_BYTES)
+        total += line.len() + 1
+        if total > ah.config.WINDOW_BYTES {
+            kept.push(MARK.clone())
+            break
+        }
+        kept.push(line)
+    }
+    Window { text: fit(rules.redact(bounded(kept, ah.config.WINDOW_BYTES)), ah.config.WINDOW_BYTES), end }
+}
+
+struct Said { user: bool, text: str }
+
+/// What a record says, `None` for anything that is no message of the user or the agent.
+fn said(line: str) -> Option<Said> {
+    let r = try { ah.json.parse(line)? } catch { _ => return .None }
+    let role = r.str_of("type") ?? ""
+    if role != "user" && role != "assistant" { return .None }
+    let content = match r.get("message") { .Some(m) => m.member("content"), .None => return .None }
+    let parts: Vec<str> = []
+    match content {
+        .Str(s) => parts.push(s.clone()),
+        .Arr(xs) => {
+            for x in xs {
+                if !x.is_obj() { return .None }
+                let kind = x.str_of("type") ?? ""
+                if kind == "text" && x.truthy_at("text") { parts.push(x.str_of("text") ?? return .None) }
+                else if kind == "tool_use" { parts.push("[tool: ${if x.has_key("name") { x.member("name").show() } else { "?" }}]") }
+            }
+        },
+        _ => return .None,
+    }
+    if parts.len() == 0 { return .None }
+    let kept: Vec<str> = []
+    for p in parts { if !ah.text.blank(p) { kept.push(ah.text.strip(p)) } }
+    let text = ah.text.joined(kept, " ")
+    if ah.text.length(text) > ah.config.DIGEST_RECORD_CHARS { text = "${ah.text.head(text, ah.config.DIGEST_RECORD_CHARS)}$MARK" }
+    .Some(Said { user: role == "user", text })
+}
+
+/// The last `exchanges` exchanges before byte `end`, tool output left out.
+pub fn digest(mut rules: ah.redact.Rules, path: str, end: i64, exchanges: i64) -> str needs { ah.os.World } fails { ah.os.Exc } {
+    if end <= 0 || !ah.os.exists(path) { return "" }
+    let data = read_range(path, 0, std.num.min(end.to_u64(), ah.os.stat(path)?.len))?
+    let lines = ah.text.line_ranges(data)
+    let kept: Vec<str> = []
+    let total: u64 = 0
+    let users: i64 = 0
+    for k in 0..lines.len() {
+        let r = lines[lines.len() - 1 - k]
+        let s = said(data[r.0..r.1].clone()) ?? continue
+        let line = "${if s.user { "user" } else { "assistant" }}: ${s.text}"
+        ah.os.encodable(line)?
+        total += line.len() + 1
+        if total > ah.config.DIGEST_BYTES {
+            kept.push(MARK.clone())
+            break
+        }
+        kept.push(line)
+        if s.user { users += 1 }
+        if s.user && users >= exchanges { break }
+    }
+    if kept.len() == 0 { return "" }
+    fit(rules.redact(bounded(kept, ah.config.DIGEST_BYTES)), ah.config.DIGEST_BYTES)
+}
+
+test "clips and bounds" {
+    assert clip("abcdefghijklmnopqrstuvwxyz", 20) == "abcdef...[truncated]"
+    assert bounded(["c", "b", "a"], 100) == "a\nb\nc"
+    assert bounded(["cccccc", "bbbbbbbbbbbbbbbbbbbb"], 24) == "...[truncated]\ncccccc"
+    let s = said("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\" hi \"},{\"type\":\"tool_use\",\"name\":\"Read\"}]}}") ?? fail std.NotFound {}
+    assert s.text == "hi [tool: Read]" && !s.user
+    assert said("{\"type\":\"user\",\"message\":{\"content\":[1]}}").is_none()
+}
