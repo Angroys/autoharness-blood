@@ -1,13 +1,12 @@
-# autoharness-blood
+# autoharness-blood: an autoharness port in Blood for Claude Code skill management
 
-An exact-behaviour port of [autoharness](https://github.com/tigerless-labs/autoharness) 0.6.0 (Python) to
-Blood. It is an independent port, not made or endorsed by the original project.
+autoharness-blood is an independent port of [autoharness](https://github.com/tigerless-labs/autoharness) 0.6.0 to [Blood](https://github.com/anomalyco/blood) that runs as a Claude Code plugin to maintain a library of skills. After a stretch of work, a child agent reads the redacted transcript and proposes skills, a program checks and writes each proposal, and unused skills are archived while touching only skills it created. It is not made or endorsed by the original project. Blood is pre-alpha (built with 0.0.23), so expect rough edges.
 
 It is a Claude Code plugin that maintains a library of skills. After a stretch of work a child agent reads
 the redacted transcript and proposes skills. A program, not a model, checks every proposal and writes it.
 Skills that nobody uses are archived. It changes only skills that it created.
 
-Blood is pre-alpha (built with 0.0.23). Expect rough edges.
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Build and test
 
@@ -75,3 +74,17 @@ Median of a few runs on a busy Apple silicon Mac, so approximate:
 
 MIT, like the original. Design, texts, agents, skill, format specification and redaction rules come from
 autoharness by Tigerless Labs; see `LICENSE`.
+
+## Questions
+
+### Can autoharness-blood replace autoharness?
+
+It keeps the same `AUTOHARNESS_*` variables, folders, and plugin identifier, and matched autoharness 0.6.0 across 211 random sessions and 32 fixed scenarios using a stand-in for `claude`. However, Blood is pre-alpha (built with 0.0.23), it has not been tested on Linux, Windows, a real `claude` session, or desktop notifications, and it omits the unused `restore` and `remove` library functions as well as `~user` paths and non-UTF-8 file names.
+
+### How fast is autoharness-blood compared to autoharness?
+
+In approximate benchmarks measured by this project on a busy Apple silicon Mac (median of a few runs), one tool-call hook took 30 ms and 4.3 MB peak memory versus 100 ms and 27.4 MB for autoharness 0.6.0. Starting a session with 1,000 skills took 235 ms and 4.3 MB versus 584 ms and 29.0 MB, and a 40 MB reflection transcript took 159 ms and 42.6 MB versus 704 ms and 163.6 MB.
+
+### Can I run autoharness-blood and autoharness at the same time in Claude Code?
+
+No, do not install both plugins at once because autoharness-blood keeps the `autoharness` identifier used in agent and tool names. Both read and write the same skill library and `AUTOHARNESS_*` files, so you can switch between them by loading one plugin directory at a time.
